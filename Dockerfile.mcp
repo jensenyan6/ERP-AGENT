@@ -11,4 +11,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY src ./src
 
 EXPOSE 9000
-CMD ["python", "src/mcp_server/server_main.py"]
+CMD ["python", "-m", "src.mcp_server.server_main"]

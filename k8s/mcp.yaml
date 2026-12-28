@@ -35,8 +35,12 @@ spec:
           envFrom:
             - configMapRef:
                 name: erp-agent-config
-            - secretRef:
-                name: erp-agent-secret
+          env:
+            - name: MCP_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: erp-agent-secret
+                  key: MCP_AUTH_TOKEN
           readinessProbe:
             tcpSocket:
               port: 9000

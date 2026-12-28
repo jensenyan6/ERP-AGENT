@@ -18,8 +18,9 @@ data:
   MONGODB_URI: "mongodb://mongo:27017"
   MONGODB_DB_NAME: "erp_agent"
 
-  ERP_BASE_URL: "http://47.92.108.163:8081"
+  ERP_BASE_URL: "http://erp:8081"
 
+  MCP_HOST: "0.0.0.0"
   MCP_SERVER_URL: "http://mcp:9000"
   MCP_TRANSPORT: "streamable-http"
   MCP_STREAMABLE_PATH: "/mcp"

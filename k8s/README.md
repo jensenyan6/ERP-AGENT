@@ -1,40 +1,7 @@
-# ERP-AGENT K8s 部署说明
+# Kubernetes 联调模板
 
-## 组件
-- `mongo`：会话/偏好/幂等/审批审计
-- `redis`：异步偏好队列
-- `mcp`：ERP MCP 网关（Streamable HTTP）
-- `web`：FastAPI + Agent（带 DinD sidecar 创建沙箱）
-- `gvisor-runtimeclass`：gVisor 运行时（需节点预装 runsc）
+清单包含 Web、MCP、MongoDB、Redis、导出文件 PVC 与 Ingress。先在隔离环境构建镜像并将镜像地址替换为实际仓库版本。配置 `configmap.yaml` 的 ERP、模型、前端域名和存储地址。通过组织的密钥管理流程注入 Web 的 JWT 签名密钥、MCP 内部令牌与模型凭证。`secret.example.yaml` 提供字段名称。
 
-## 部署
-```bash
-# 1) 构建并推送镜像（替换 registry.example.com）
-docker build -f Dockerfile -t registry.example.com/erp-agent-web:latest .
-docker build -f Dockerfile.mcp -t registry.example.com/erp-agent-mcp:latest .
-docker build -f Dockerfile.sandbox -t registry.example.com/erp-sandbox-runtime:latest .
-docker push registry.example.com/erp-agent-web:latest
-docker push registry.example.com/erp-agent-mcp:latest
-docker push registry.example.com/erp-sandbox-runtime:latest
+Web 与 MCP 需要访问同一应用数据库。MCP 服务留在集群内。Ingress 应启用 TLS、关闭 SSE 缓冲，并按实际流的时长设置上游超时。多 Web 实例需要可用的共享导出 PVC，验证 StorageClass 对 ReadWriteMany 的支持。
 
-# 2) 配置 secret（不要提交真实值）
-kubectl apply -f k8s/namespace.yaml
-kubectl apply -f k8s/secret.example.yaml   # 或替换为 External Secrets
-kubectl apply -f k8s/configmap.yaml
-kubectl apply -f k8s/download-pvc.yaml
-kubectl apply -f k8s/mongo.yaml
-kubectl apply -f k8s/redis.yaml
-kubectl apply -f k8s/mcp.yaml
-kubectl apply -f k8s/web.yaml
-kubectl apply -f k8s/ingress.yaml
-
-# 3) 可选：gVisor
-kubectl apply -f k8s/gvisor-runtimeclass.yaml
-```
-
-## 重要说明
-1. **沙箱**：`web.yaml` 用 `docker:24-dind` sidecar 让现有 Docker SDK 创建用户沙箱，属于**过渡方案**。DinD 需要 privileged，安全等级低于 gVisor/microVM。生产建议把沙箱替换为独立 `sandbox-agent` 服务，并把沙箱 Pod 设置 `runtimeClassName: gvisor`。
-2. `SANDBOX_IMAGE` 必须是 **DinD 内可拉取** 的镜像地址（先 push 到仓库）。
-3. `SANDBOX_NETWORK_MODE=none` 时 web-scraper 等需要联网的技能不可用；需要联网时改为白名单代理或单独的网络出口。
-4. 前端生产必须使用 JWT：登录后写入 `localStorage.erp_agent_token`；`ALLOWED_ORIGINS` 改成真实域名。
-5. MCP/Sandbox 的 trace 已透传（`X-Request-Id`），可在日志中按 trace 检索。
+清单使用 privileged DinD 作为联调运行时，Docker TCP 监听仅限 Pod 回环。可在独立执行节点配置 gVisor 或其他隔离运行时。仅应用 `RuntimeClass` 不会为 DinD 创建的子容器自动配置隔离。正式部署前应接入独立沙箱服务，验证实际运行时选项，并为数据库、Redis 和内部网络补齐认证、网络策略及备份。详见 [运行与验收](../docs/运行与验收.md)。

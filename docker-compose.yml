@@ -1,4 +1,4 @@
-# 生产部署示例：
+# 单机集成示例，部署前需隔离 Docker 访问并配置内部服务鉴权。
 # 1) docker build -f Dockerfile.sandbox -t erp-sandbox-runtime:latest .
 # 2) 修改 .env / 环境变量（JWT_SECRET、MCP_AUTH_TOKEN、ERP_BASE_URL 等）
 # 3) docker compose up -d
@@ -11,8 +11,6 @@ services:
   mongo:
     image: mongo:7
     restart: unless-stopped
-    ports:
-      - "27017:27017"
     volumes:
       - mongo_data:/data/db
     healthcheck:
@@ -25,8 +23,6 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
-    ports:
-      - "6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -41,6 +37,7 @@ services:
       dockerfile: Dockerfile.mcp
     restart: unless-stopped
     environment:
+      APP_ENV: prod
       MONGODB_URI: mongodb://mongo:27017
       MONGODB_DB_NAME: erp_agent
       ERP_BASE_URL: ${ERP_BASE_URL}
@@ -50,8 +47,6 @@ services:
       MCP_STREAMABLE_PATH: /mcp
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN}
       IDEMPOTENCY_REQUIRED: "true"
-    ports:
-      - "9000:9000"
     depends_on:
       mongo:
         condition: service_healthy
@@ -88,10 +83,11 @@ services:
       SANDBOX_NETWORK_MODE: ${SANDBOX_NETWORK_MODE:-none}
       SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       # 仅单机 compose 示例；生产请改为远程沙箱服务，避免暴露 Docker socket
       - /var/run/docker.sock:/var/run/docker.sock
+      - downloads:/app/src/download
     depends_on:
       mongo:
         condition: service_healthy
@@ -103,3 +99,4 @@ services:
 volumes:
   mongo_data:
   redis_data:
+  downloads:
