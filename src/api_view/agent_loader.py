@@ -14,7 +14,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import uuid
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from weakref import WeakValueDictionary
 
 from fastapi import HTTPException
@@ -102,6 +102,7 @@ class AgentLoader:
                 [("tenant_id", 1), ("user_id", 1), ("thread_id", 1), ("created_at", -1)]
             )
             await db.approval_audit.create_index("interrupt_id")
+            await db.approval_audit.create_index([("tenant_id", 1), ("grant_expires_at", 1)])
             await db.conversation_leases.create_index("expires_at", expireAfterSeconds=0)
         except Exception:
             web_logger.error("Required MongoDB indexes could not be initialized")
@@ -324,11 +325,18 @@ class AgentLoader:
         self, thread_id: str, tenant_id: str, user_id: str, trace_id: str, summary: dict
     ):
         """只记决策、操作与摘要。审计写入失败时不执行决策。"""
+        now = datetime.now(timezone.utc)
+        grant = {}
+        if summary["kind"] == "hitl_approval":
+            # 授权窗口从人工决定起算，待审批卡本身不受影响。此字段不能创建 TTL 索引。
+            grant["grant_expires_at"] = now + timedelta(minutes=5)
+            grant["_id"] = f"{tenant_id}:{user_id}:{summary['interrupt_id']}"
         await get_db().approval_audit.insert_one({
             **owner_filter(tenant_id, user_id, thread_id),
             "trace_id": trace_id,
             **summary,
-            "created_at": datetime.now().isoformat(),
+            **grant,
+            "created_at": now.isoformat(),
         })
 
     async def close(self):

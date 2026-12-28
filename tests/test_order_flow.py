@@ -123,6 +123,14 @@ def test_approval_flow(mongo_db, order, monkeypatch):
                     audit = mongo_db.approval_audit.find_one()
                     assert audit["actions"][0]["decision"] == "approve"
                     assert audit["actions"][0]["execution"] == "completed"
+                    from pymongo.errors import DuplicateKeyError
+                    import pytest
+                    with pytest.raises(DuplicateKeyError):
+                        await agent_loader.save_approval_audit(
+                            thread, "t1", "buyer", "another-request",
+                            {"kind": "hitl_approval", "interrupt_id": card["interrupt_id"],
+                             "actions": audit["actions"]},
+                        )
                     record = (await web.get(f"/api/history/{thread}/approvals")).json()["records"][0]
                     assert "write_key" not in record["actions"][0]
                     assert record["actions"][0]["execution"] == "completed"

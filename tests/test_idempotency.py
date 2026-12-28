@@ -132,3 +132,38 @@ def test_unconfirmed_current_status_blocks_patch(mongo_db, monkeypatch, current)
     result = run(order_tools._write("order_update_status", args))
     assert json.loads(result)["code"] == 412
     client.patch.assert_not_awaited()
+
+
+def test_one_time_production_grant_survives_cache_expiration(mongo_db, monkeypatch, order):
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(idempotency, "APP_ENV", "prod")
+    digest = action_digest("order_create", order)
+    now = datetime.now(timezone.utc)
+    audit = mongo_db.approval_audit
+    audit.insert_one({
+        "tenant_id": "factory", "user_id": "buyer", "trace_id": "req",
+        "interrupt_id": "approval", "kind": "hitl_approval",
+        "grant_expires_at": now - timedelta(seconds=1),
+        "actions": [{"decision": "approve", "digest": digest}],
+    })
+    send = AsyncMock(return_value={"code": 200})
+
+    async def submit():
+        trace.bind("req", "factory", "buyer", "approval", (digest,))
+        return await idempotency.arun_idempotent("order_create", order, send)
+
+    assert json.loads(run(submit()))["code"] == 403
+    send.assert_not_awaited()
+    audit.update_one({}, {"$set": {"grant_expires_at": now + timedelta(minutes=5)}})
+
+    async def race():
+        return await asyncio.gather(*(submit() for _ in range(8)))
+
+    results = run(race())
+    assert results.count({"code": 200}) == 1
+    assert sum(isinstance(r, str) and json.loads(r)["code"] == 403 for r in results) == 7
+    mongo_db.erp_write_requests.delete_one({"status": "completed"})
+    assert json.loads(run(submit()))["code"] == 403
+    assert audit.find_one()["actions"][0]["execution"] == "completed"
+    send.assert_awaited_once()

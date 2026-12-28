@@ -21,6 +21,7 @@ export interface SSEToolResultEvent {
   type: "tool_result";
   id: string;
   failed: boolean;
+  uncertain?: boolean;
   name: string;
   content: string;
 }

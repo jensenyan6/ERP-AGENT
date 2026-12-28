@@ -69,11 +69,23 @@ class IdempotencyStore:
             return False
         tenant, user = trace.actor()
         coll = self.collection().database["approval_audit"]
+        # 原子消费批准项，防止并发重放覆盖终态或在幂等记录过期后再次执行。
+        action = {"decision": "approve", "digest": digest}
+        query = {
+            "tenant_id": tenant, "user_id": user, "trace_id": trace.current_trace_id(),
+            "interrupt_id": trace.approval_id(), "kind": "hitl_approval",
+        }
+        now = datetime.now(timezone.utc)
+        if status == "submitted":
+            action["execution"] = {"$exists": False}
+            query["grant_expires_at"] = {"$gt": now}
+        else:
+            action.update(execution="submitted", write_key=key)
+        query["actions"] = {"$elemMatch": action}
         result = coll.update_one(
-            {"tenant_id": tenant, "user_id": user, "trace_id": trace.current_trace_id(),
-             "interrupt_id": trace.approval_id(),
-             "actions": {"$elemMatch": {"decision": "approve", "digest": digest}}},
-            {"$set": {"actions.$.execution": status, "actions.$.write_key": key}},
+            query,
+            {"$set": {"actions.$.execution": status, "actions.$.write_key": key,
+                      "actions.$.updated_at": now}},
         )
         return result.matched_count == 1
 
@@ -141,7 +153,7 @@ async def arun_idempotent(tool_name: str, payload: dict, fn):
     except PyMongoError:
         return problem(503, "审批记录不可用，未执行写入")
     if APP_ENV == "prod" and not authorized:
-        return problem(403, "未找到本次操作的批准记录")
+        return problem(403, "批准记录不存在、已使用或已过期，请核对审批记录")
     result = await _execute(key, tool_name, payload, fn)
     if authorized:
         parsed = json.loads(result) if isinstance(result, str) else result
@@ -149,7 +161,9 @@ async def arun_idempotent(tool_name: str, payload: dict, fn):
         if isinstance(result, str) and str(parsed["code"]) in {"409", "503"}:
             status = "unknown"
         try:
-            await asyncio.to_thread(idempotency_store.record_action, digest, key, status)
+            saved = await asyncio.to_thread(idempotency_store.record_action, digest, key, status)
+            if not saved:
+                mcp_logger.error("Audit state mismatch: key=%s", key[:12])
         except PyMongoError:
             mcp_logger.error(f"Audit result pending reconciliation: key={key[:12]}")
     return result
@@ -158,7 +172,10 @@ async def arun_idempotent(tool_name: str, payload: dict, fn):
 async def _execute(key: str, tool_name: str, payload: dict, fn):
     fingerprint = action_digest(tool_name, [trace.actor(), payload])
     attempt = uuid.uuid4().hex
-    uncertain = problem(503, "写入结果待核对。请按单号或请求编号查询 ERP，禁止自动重试或更换单号重下。")
+    uncertain = json.dumps({
+        "code": 503, "execution": "unknown", "data": None,
+        "message": "写入结果待核对。请按单号或请求编号查询 ERP，禁止自动重试或更换单号重下。",
+    }, ensure_ascii=False)
     try:
         status, cached = await asyncio.to_thread(idempotency_store.begin, key, fingerprint, attempt)
     except PyMongoError:

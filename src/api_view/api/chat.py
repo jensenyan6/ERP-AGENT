@@ -14,7 +14,7 @@ from typing import AsyncGenerator
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
-from pymongo.errors import PyMongoError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from fastapi.responses import StreamingResponse
 from langgraph.types import Command
 
@@ -293,18 +293,20 @@ async def _stream(message, thread_id, identity, agent, config, resume) -> AsyncG
                     tool_name = getattr(token, "name", None) or "unknown"
                     call_id = getattr(token, "tool_call_id", "")
                     failed = getattr(token, "status", None) == "error"
+                    uncertain = False
                     tool_content = content if isinstance(content, str) else str(content)
                     try:
                         parsed = json.loads(tool_content)
                         if isinstance(parsed, dict) and "code" in parsed:
-                            failed |= str(parsed["code"]) not in {"0", "200", "201", "204"}
+                            uncertain = parsed.get("execution") == "unknown" or str(parsed["code"]) == "202"
+                            failed |= parsed.get("success") is False or str(parsed["code"]) not in {"0", "200", "201", "204"}
                     except ValueError:
                         pass
                     # 匹配调用 ID，避免同一个工具并发请求时串结果
                     for tc in tool_calls_buffer:
                         if tc["id"] == call_id:
                             tc["result"] = tool_content[:1000]
-                            tc["status"] = "error" if failed else "done"
+                            tc["status"] = "unknown" if uncertain else ("error" if failed else "done")
                             break
 
                     # 检测 TODO 工具调用，发射任务列表更新事件
@@ -325,10 +327,10 @@ async def _stream(message, thread_id, identity, agent, config, resume) -> AsyncG
                         except Exception:
                             pass
 
-                    record_tool_call(tool_name, "error" if failed else "ok")
+                    record_tool_call(tool_name, "unknown" if uncertain else ("error" if failed else "ok"))
                     yield sse_event("tool_result", {
                         "name": tool_name,
-                        "content": tool_content[:2000], "id": call_id, "failed": failed,
+                        "content": tool_content[:2000], "id": call_id, "failed": failed, "uncertain": uncertain,
                     })
                     yield sse_event("tool_end", {
                         "id": getattr(token, "tool_call_id", ""),
@@ -431,6 +433,8 @@ async def chat_resume(thread_id: str, request: ResumeRequest, identity: Identity
         await agent_loader.save_approval_audit(
             thread_id, identity.tenant_id, identity.user_id, current_trace_id(), audit
         )
+    except DuplicateKeyError:
+        raise HTTPException(409, "该审批已记录，请先核对审批回执") from None
     except PyMongoError:
         raise HTTPException(503, "无法写入审计记录，未执行该操作") from None
     return _response(thread_id, stream_chat_response(

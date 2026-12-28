@@ -76,7 +76,7 @@ export function useChat() {
           if (!toolCallsRef.current.some(tc => tc.id === event.id)) break;
           toolCallsRef.current = toolCallsRef.current.map((tc) =>
             tc.id === event.id
-              ? { ...tc, result: event.content, status: event.failed ? "error" as const : "done" as const }
+              ? { ...tc, result: event.content, status: event.uncertain ? "unknown" as const : event.failed ? "error" as const : "done" as const }
               : tc
           );
           updateAssistantMessage();
