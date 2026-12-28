@@ -99,3 +99,23 @@ export async function getApprovals(id: string, signal: AbortSignal): Promise<App
   const response = await request("/history/" + encodeURIComponent(id) + "/approvals", { signal });
   return (await response.json()).records;
 }
+
+
+export interface ReviewTask {
+  _id: string;
+  owner: string;
+  next_role: string;
+  created_at: string;
+  actions: NonNullable<InterruptData["actions"]>;
+}
+
+export async function getReviews(): Promise<ReviewTask[]> {
+  return (await request("/reviews")).json();
+}
+
+export async function voteReview(task: ReviewTask, decision: "approve" | "reject") {
+  await request("/reviews/" + encodeURIComponent(task._id), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ role: task.next_role, decision }),
+  });
+}

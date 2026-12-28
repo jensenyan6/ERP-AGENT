@@ -120,6 +120,7 @@ export interface InterruptData {
   interrupt_id: string;
   actions?: ApprovalAction[];
   can_approve?: boolean;
+  review?: { state: string; next_role?: string };
   interrupt_type: string;
   // order_info_supplement
   extracted_data?: Record<string, unknown>;

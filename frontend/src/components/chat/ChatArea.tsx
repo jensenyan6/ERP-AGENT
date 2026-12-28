@@ -10,6 +10,7 @@ import ThinkingIndicator from "./ThinkingIndicator";
 import TodoListPanel from "./TodoListPanel";
 import HarnessPhaseBar from "./HarnessPhaseBar";
 import InterruptBanner from "@/components/interrupt/InterruptBanner";
+import ReviewInbox from "./ReviewInbox";
 import ApprovalHistory from "./ApprovalHistory";
 import UserMenu from "@/components/auth/UserMenu";
 
@@ -62,6 +63,7 @@ export default function ChatArea({
         <button className="text-slate-600 md:hidden" aria-label="打开会话列表" onClick={onMenu}><PanelLeft size={20} /></button>
         <span className="min-w-0 flex-1 truncate text-sm font-medium text-slate-800">{title || "新会话"}</span>
         <div className="flex items-center gap-3">
+          <ReviewInbox />
           {hasMessages && <ApprovalHistory id={threadId} streaming={streaming} />}
           <button
             onClick={() => setShowProcess((v) => !v)}

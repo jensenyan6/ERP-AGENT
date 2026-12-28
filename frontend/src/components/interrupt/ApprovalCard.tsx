@@ -5,6 +5,8 @@ import type { InterruptData } from "@/lib/types";
 
 interface Props {
   data: InterruptData;
+  reviewOnly?: boolean;
+  busy?: boolean;
   onApprove: () => void;
   onReject: () => void;
 }
@@ -13,13 +15,13 @@ const operations: Record<string, string> = {
   order_create: "创建采购订单", order_update: "修改采购订单", order_update_status: "变更订单状态",
 };
 const fields: Record<string, string> = {
-  id: "订单 ID", orderNumber: "订单编号", supplierId: "供应商 ID", expectedDeliveryDate: "期望到货",
+  expected_version: "订单版本", id: "订单 ID", orderNumber: "订单编号", supplierId: "供应商 ID", expectedDeliveryDate: "期望到货",
   warehouseLocation: "收货仓库", remark: "备注", status: "目标状态",
 };
 const statuses = ["待审核", "已审核", "已发货", "已收货", "已完成"];
 const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" });
 
-export default function ApprovalCard({ data, onApprove, onReject }: Props) {
+export default function ApprovalCard({ data, onApprove, onReject, reviewOnly, busy }: Props) {
   const actions = data.actions ?? [];
   const blocked = !data.can_approve || !actions.length || actions.some(a => a.error || !a.order_data);
   const scope = actions.length > 1 ? `全部 ${actions.length} 项` : "执行";
@@ -64,10 +66,17 @@ export default function ApprovalCard({ data, onApprove, onReject }: Props) {
           </article>;
         })}
       </div>
-      {!data.can_approve && <p className="px-5 pb-3 text-xs text-amber-800">当前账号没有采购审批权限，可拒绝本次操作。</p>}
+      {data.review && <p className="px-5 pb-3 text-xs text-blue-900">
+        {data.review.state === "approved" ? "独立复核已通过，请核对后提交 ERP。"
+          : data.review.state === "rejected" ? "复核已驳回，请取消并修改订单。"
+          : data.review.state === "pending"
+            ? (data.review.next_role === "finance_approver" ? "等待财务复核" : "等待部门采购复核") + "，重新打开会话可刷新进度。"
+            : "已处理，请查看审批记录。"}
+      </p>}
+      {!data.review && !data.can_approve && <p className="px-5 pb-3 text-xs text-amber-800">当前账号没有采购审批权限，可拒绝本次操作。</p>}
       <footer className="flex justify-end gap-3 border-t border-slate-100 px-5 py-3">
-        <button onClick={onReject} className="flex items-center gap-1 rounded-lg border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:border-red-300 hover:text-red-600"><X size={15} />拒绝</button>
-        <button onClick={onApprove} disabled={blocked} className="flex items-center gap-1 rounded-lg bg-blue-700 px-4 py-2 text-sm text-white hover:bg-blue-800 disabled:opacity-40"><Check size={15} />批准{scope}</button>
+        <button disabled={busy} onClick={onReject} className="flex items-center gap-1 rounded-lg border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:border-red-300 hover:text-red-600"><X size={15} />{data.review ? "取消申请" : "拒绝"}</button>
+        <button onClick={onApprove} disabled={blocked || busy} className="flex items-center gap-1 rounded-lg bg-blue-700 px-4 py-2 text-sm text-white hover:bg-blue-800 disabled:opacity-40"><Check size={15} />{reviewOnly ? "复核通过" : data.review ? "提交 ERP" : "批准" + scope}</button>
       </footer>
     </section>
   );
