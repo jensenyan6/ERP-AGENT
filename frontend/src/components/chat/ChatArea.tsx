@@ -1,5 +1,6 @@
 "use client";
 
+import { PanelLeft } from "lucide-react";
 import { useState } from "react";
 import { ChatMessage, InterruptData, TodoItem } from "@/lib/types";
 import MessageList from "./MessageList";
@@ -9,6 +10,7 @@ import ThinkingIndicator from "./ThinkingIndicator";
 import TodoListPanel from "./TodoListPanel";
 import HarnessPhaseBar from "./HarnessPhaseBar";
 import InterruptBanner from "@/components/interrupt/InterruptBanner";
+import ApprovalHistory from "./ApprovalHistory";
 import UserMenu from "@/components/auth/UserMenu";
 
 interface Props {
@@ -19,7 +21,10 @@ interface Props {
   interruptData: InterruptData | null;
   todoItems: TodoItem[];
   todoVisible: boolean;
-  pendingQueue: string[];
+  title?: string;
+  threadId: string;
+  opening: boolean;
+  onMenu: () => void;
   phase: string;
   phaseLabel: string;
   onSend: (msg: string) => void;
@@ -37,7 +42,7 @@ export default function ChatArea({
   interruptData,
   todoItems,
   todoVisible,
-  pendingQueue,
+  title, threadId, opening, onMenu,
   phase,
   phaseLabel,
   onSend,
@@ -47,14 +52,17 @@ export default function ChatArea({
   onStop,
 }: Props) {
   const [showProcess, setShowProcess] = useState(false);
-  const hasMessages = messages.length > 0;
+  const hasMessages = messages.length > 0 || interrupted;
+  if (opening) return <main className="m-auto text-sm text-slate-500">正在读取会话…</main>;
 
   return (
-    <main className="flex-1 flex flex-col h-screen bg-gray-50/50 min-w-0">
+    <main className="flex-1 flex flex-col h-dvh bg-[#fafbfd] min-w-0">
       {/* 顶部工具栏（默认只展示结果，执行过程按需展开） */}
-      <div className="flex items-center justify-between px-6 py-2 border-b border-gray-100 bg-white/80 backdrop-blur-sm">
-        <span className="text-xs text-gray-400">DeepAgent 智能助手</span>
+      <div className="relative z-10 flex items-center justify-between gap-3 px-4 sm:px-6 py-3 border-b border-gray-100 bg-white/80 backdrop-blur-sm">
+        <button className="text-slate-600 md:hidden" aria-label="打开会话列表" onClick={onMenu}><PanelLeft size={20} /></button>
+        <span className="min-w-0 flex-1 truncate text-sm font-medium text-slate-800">{title || "新会话"}</span>
         <div className="flex items-center gap-3">
+          {hasMessages && <ApprovalHistory id={threadId} streaming={streaming} />}
           <button
             onClick={() => setShowProcess((v) => !v)}
             className={`rounded-md px-2 py-1 text-[11px] transition-colors ${
@@ -90,24 +98,25 @@ export default function ChatArea({
       {thinking && <ThinkingIndicator visible={thinking} />}
 
       {/* 中断交互区 */}
-      {interrupted && interruptData && (
+      {interrupted && interruptData && !streaming && (
+        <div className="max-h-[75dvh] overflow-y-auto px-3 pb-5">
         <InterruptBanner
-          key={JSON.stringify(interruptData)}
+          key={interruptData.interrupt_id}
           data={interruptData}
           onSupplement={onSupplement}
           onApprove={onApprove}
           onReject={onReject}
         />
+        </div>
       )}
 
       {/* 输入区 */}
-      <InputBar
+      {(!interrupted || streaming) && <InputBar
         onSend={onSend}
         disabled={streaming}
         streaming={streaming}
         onStop={onStop}
-        queued={pendingQueue.length}
-      />
+      />}
     </main>
   );
 }

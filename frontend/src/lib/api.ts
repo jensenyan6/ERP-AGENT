@@ -1,115 +1,101 @@
-import { Conversation, ChatRequest, ResumeRequest } from "./types";
+import type { Conversation, ChatRequest, ResumeRequest, InterruptData, ChatMessage } from "./types";
+import { clearToken, getToken } from "./auth";
 
-const BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000/api";
+export const BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL || "/api").replace(/\/$/, "");
 
-// 开发模式身份（生产环境请登录后把 JWT 写入 localStorage）
-const USER_ID = "user-001";
-const TOKEN_KEY = "erp_agent_token";
-
-function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  const headers: Record<string, string> = {
-    // dev 模式后端会读取这两个 header；生产 JWT 模式只认 Authorization
-    // 注意：HTTP header 只能是 ISO-8859-1，不能放中文用户名；用户名走 JWT/请求体
-    "X-User-Id": USER_ID,
-    ...extra,
-  };
-  if (typeof window !== "undefined") {
-    const token = window.localStorage.getItem(TOKEN_KEY);
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-  }
-  return headers;
-}
-
-// ===== 对话 API =====
-export async function streamChat(
-  request: ChatRequest,
-  onChunk: (chunk: string) => void,
-  signal?: AbortSignal
-): Promise<void> {
-  const response = await fetch(`${BASE_URL}/chat/stream`, {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify(request),
-    signal,
+async function request(path: string, init: RequestInit = {}, token = getToken()) {
+  const headers = new Headers(init.headers);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const response = await fetch(BASE_URL + path, {
+    ...init, headers, cache: "no-store", redirect: "error",
   });
-
-  if (!response.ok) {
-    throw new Error(`Stream failed: ${response.status}`);
+  if (response.ok) return response;
+  if (response.status === 401 && token && getToken() === token) {
+    clearToken();
+    window.dispatchEvent(new Event("session-expired"));
   }
-
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("No response body");
-
-  const decoder = new TextDecoder();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    onChunk(decoder.decode(value, { stream: true }));
-  }
+  const data = await response.json().catch(() => null);
+  const detail = typeof data?.detail === "string" ? data.detail : "服务暂时不可用";
+  const trace = response.headers.get("X-Request-Id");
+  throw new Error(detail + (trace ? `（请求编号 ${trace}）` : ""));
 }
 
-export async function resumeChat(
-  request: ResumeRequest,
-  onChunk: (chunk: string) => void,
-  signal?: AbortSignal
-): Promise<void> {
-  const response = await fetch(
-    `${BASE_URL}/chat/${request.thread_id}/resume`,
-    {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(request),
-      signal,
+export async function verifyToken(token: string) {
+  return (await request("/auth/me", {}, token)).json();
+}
+
+async function stream(path: string, body: unknown, onChunk: (v: string) => void, signal?: AbortSignal) {
+  const response = await request(path, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body), signal,
+  });
+  if (!response.body) throw new Error("未收到对话数据");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      onChunk(decoder.decode(value, { stream: true }));
     }
-  );
-
-  if (!response.ok) {
-    throw new Error(`Resume failed: ${response.status}`);
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("No response body");
-
-  const decoder = new TextDecoder();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    onChunk(decoder.decode(value, { stream: true }));
+    onChunk(decoder.decode());
+  } finally {
+    reader.releaseLock();
   }
 }
 
-export async function getChatState(threadId: string) {
-  const res = await fetch(`${BASE_URL}/chat/${threadId}/state`, {
-    headers: authHeaders(),
-  });
-  if (!res.ok) throw new Error(`State failed: ${res.status}`);
-  return res.json();
+export function streamChat(body: ChatRequest, onChunk: (chunk: string) => void, signal?: AbortSignal) {
+  return stream("/chat/stream", body, onChunk, signal);
 }
 
-// ===== 历史 API =====
+export function resumeChat(body: ResumeRequest, onChunk: (chunk: string) => void, signal?: AbortSignal) {
+  const { thread_id, ...decision } = body;
+  return stream(`/chat/${encodeURIComponent(thread_id)}/resume`, decision, onChunk, signal);
+}
+
+export async function getChatState(id: string): Promise<{interrupt: InterruptData | null}> {
+  return (await request(`/chat/${encodeURIComponent(id)}/state`)).json();
+}
+
 export async function getConversations(): Promise<Conversation[]> {
-  const res = await fetch(`${BASE_URL}/history`, {
-    headers: authHeaders(),
-  });
-  if (!res.ok) throw new Error(`History failed: ${res.status}`);
-  const data = await res.json();
-  return data.conversations ?? [];
+  return (await (await request("/history")).json()).conversations ?? [];
 }
 
-export async function getMessages(threadId: string) {
-  const res = await fetch(`${BASE_URL}/history/${threadId}/messages`, {
-    headers: authHeaders(),
-  });
-  if (!res.ok) throw new Error(`Messages failed: ${res.status}`);
-  const data = await res.json();
-  return data.messages ?? [];
+export async function getMessages(id: string): Promise<ChatMessage[]> {
+  const data = await (await request(`/history/${encodeURIComponent(id)}/messages`)).json();
+  return data.messages.map((msg: ChatMessage, i: number) => ({
+    ...msg, id: msg.id || `msg-${i}`, timestamp: new Date(msg.timestamp).getTime(),
+  }));
 }
 
-export async function deleteConversation(threadId: string): Promise<void> {
-  const res = await fetch(`${BASE_URL}/history/${threadId}`, {
-    method: "DELETE",
-    headers: authHeaders(),
-  });
-  if (!res.ok) throw new Error(`Delete failed: ${res.status}`);
+export async function deleteConversation(id: string) {
+  await request(`/history/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+// Markdown 只能指定文件名，鉴权头始终发往配置的 API。
+export function downloadName(url?: string) {
+  const match = url?.match(/^(?:https?:\/\/(?:127\.0\.0\.1|localhost):8000)?\/api\/download\/([^/?#]+)$/);
+  if (!match) return null;
+  try {
+    const name = decodeURIComponent(match[1]);
+    return /^[\p{L}\p{N}_-][\p{L}\p{N}_ .-]{0,127}$/u.test(name) ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function download(name: string, signal?: AbortSignal) {
+  return (await request(`/download/${encodeURIComponent(name)}`, { signal })).blob();
+}
+
+
+export interface ApprovalRecord {
+  created_at: string;
+  trace_id: string;
+  actions: { tool: string; order: string | number; decision: string; execution?: string }[];
+}
+
+export async function getApprovals(id: string, signal: AbortSignal): Promise<ApprovalRecord[]> {
+  const response = await request("/history/" + encodeURIComponent(id) + "/approvals", { signal });
+  return (await response.json()).records;
 }

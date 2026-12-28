@@ -1,4 +1,4 @@
-import { SSEEvent } from "./types";
+import type { SSEEvent } from "./types";
 
 /**
  * SSE 流解析器
@@ -10,11 +10,15 @@ import { SSEEvent } from "./types";
  */
 export class SSEParser {
   private buffer: string = "";
+  private lastCR = false;
   private currentEvent: string = "";
   private currentData: string = "";
 
   parse(chunk: string): SSEEvent[] {
     const events: SSEEvent[] = [];
+    if (!chunk) return events;
+    if (this.lastCR && chunk.startsWith("\n")) chunk = chunk.slice(1);
+    this.lastCR = chunk.endsWith("\r");
     this.buffer += chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 
     let index = this.buffer.indexOf("\n");
@@ -40,6 +44,7 @@ export class SSEParser {
   }
 
   reset(): void {
+    this.lastCR = false;
     this.buffer = "";
     this.currentEvent = "";
     this.currentData = "";
@@ -71,7 +76,7 @@ export class SSEParser {
 
     try {
       const parsed = JSON.parse(data);
-      events.push({ type, ...parsed } as SSEEvent);
+      events.push({ ...parsed, type } as SSEEvent);
     } catch {
       if (type === "token") {
         events.push({ type: "token", content: data, source: "main" });

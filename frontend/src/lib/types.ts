@@ -13,11 +13,14 @@ export interface SSEToolStartEvent {
 
 export interface SSEToolArgsEvent {
   type: "tool_args";
+  id: string;
   args: string;
 }
 
 export interface SSEToolResultEvent {
   type: "tool_result";
+  id: string;
+  failed: boolean;
   name: string;
   content: string;
 }
@@ -75,6 +78,7 @@ export interface SSERevisionEvent {
 }
 
 export type SSEEvent =
+  | { type: "error"; message: string; trace_id?: string }
   | SSETokenEvent
   | SSEToolStartEvent
   | SSEToolArgsEvent
@@ -105,7 +109,16 @@ export interface InputFieldSpec {
   options?: InputFieldOption[];
 }
 
+export interface ApprovalAction {
+  tool_name: string;
+  order_data?: Record<string, unknown>;
+  error?: string;
+}
+
 export interface InterruptData {
+  interrupt_id: string;
+  actions?: ApprovalAction[];
+  can_approve?: boolean;
   interrupt_type: string;
   // order_info_supplement
   extracted_data?: Record<string, unknown>;
@@ -127,7 +140,7 @@ export interface ToolCallInfo {
   name: string;
   args: string;
   result?: string;
-  status: "running" | "done" | "error";
+  status: "running" | "done" | "error" | "paused" | "unknown";
 }
 
 export interface ChatMessage {
@@ -153,6 +166,7 @@ export interface TodoState {
 
 // ===== 会话历史 =====
 export interface Conversation {
+  pending?: boolean;
   thread_id: string;
   title: string;
   created_at: string;
@@ -163,12 +177,11 @@ export interface Conversation {
 export interface ChatRequest {
   message: string;
   thread_id: string;
-  user_id: string;
-  username: string;
 }
 
 export interface ResumeRequest {
   thread_id: string;
+  interrupt_id: string;
   resume_data: Record<string, unknown>;
 }
 

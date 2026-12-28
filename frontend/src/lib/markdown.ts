@@ -1,5 +1,3 @@
-import { getToken } from "./auth";
-
 // 表格分隔行：| --- | :---: | ---: |
 const TABLE_DELIMITER =
   /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
@@ -82,26 +80,4 @@ export function normalizeMarkdown(text: string): string {
   }
 
   return result.join("\n");
-}
-
-/**
- * 给下载链接追加当前 JWT，保证 <img> / <a> 能通过下载接口鉴权。
- */
-export function withDownloadTokens(text: string): string {
-  const token = getToken();
-  if (!token) return text;
-
-  const addToken = (url: string) => {
-    if (url.includes("token=")) return url;
-    return url + (url.includes("?") ? "&" : "?") + `token=${token}`;
-  };
-
-  return text
-    .replace(
-      /https?:\/\/(?:localhost|127\.0\.0\.1):8000\/api\/download\/[^\s)"'<>]+/g,
-      addToken
-    )
-    .replace(/(^|[\s(])(\/api\/download\/[^\s)"'<>]+)/g, (_m, prefix, url) => {
-      return `${prefix}${addToken(url)}`;
-    });
 }

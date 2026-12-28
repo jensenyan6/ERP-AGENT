@@ -3,7 +3,9 @@
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
-import { normalizeMarkdown, withDownloadTokens } from "@/lib/markdown";
+import { FileLink, FileImage } from "./Download";
+import { downloadName } from "@/lib/api";
+import { normalizeMarkdown } from "@/lib/markdown";
 
 interface Props {
   content: string;
@@ -22,29 +24,22 @@ export default function MarkdownContent({ content, streaming = false }: Props) {
     );
   }
 
-  const rendered = withDownloadTokens(normalizeMarkdown(content));
+  const rendered = normalizeMarkdown(content);
 
   return (
     <div className="text-sm markdown-body">
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkBreaks]}
         components={{
-          a: ({ node: _node, ...props }) => (
-            <a
-              {...props}
-              target="_blank"
-              rel="noreferrer"
-              className="text-blue-600 underline break-all"
-            />
-          ),
-          img: ({ node: _node, ...props }) => (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              {...props}
-              alt={props.alt || "生成图片"}
-              className="my-3 max-w-full rounded-lg border border-gray-200 shadow-sm"
-            />
-          ),
+          a: ({ href, children }) => {
+            const name = downloadName(href);
+            if (name) return <FileLink name={name}>{children}</FileLink>;
+            return <a href={href} target="_blank" rel="noreferrer" className="text-blue-600 underline break-all">{children}</a>;
+          },
+          img: ({ src, alt }) => {
+            const name = typeof src === "string" ? downloadName(src) : null;
+            return name ? <FileImage key={name} name={name} alt={alt || name} /> : <span>{alt}</span>;
+          },
           table: ({ node: _node, ...props }) => (
             <div className="my-3 overflow-x-auto">
               <table {...props} />

@@ -6,7 +6,6 @@ import { Send, Square } from "lucide-react";
 interface Props {
   onSend: (message: string) => void;
   disabled?: boolean;
-  queued?: number;
   streaming?: boolean;
   onStop?: () => void;
 }
@@ -14,7 +13,6 @@ interface Props {
 export default function InputBar({
   onSend,
   disabled,
-  queued = 0,
   streaming = false,
   onStop,
 }: Props) {
@@ -31,7 +29,7 @@ export default function InputBar({
   }, [input, disabled, onSend]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (!e.nativeEvent.isComposing && e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       handleSend();
     }
@@ -53,15 +51,12 @@ export default function InputBar({
             value={input}
             onChange={handleInput}
             onKeyDown={handleKeyDown}
-            placeholder={disabled ? "AI 正在回答，可点击右侧停止..." : "输入消息，Enter 发送..."}
+            placeholder={disabled ? "AI 正在回答，可点击右侧停止..." : "输入采购需求、订单编号或零件名称"}
             rows={1}
+            maxLength={16384}
+            aria-label="采购需求"
             className="flex-1 resize-none outline-none text-sm text-gray-800 placeholder-gray-400 max-h-[120px]"
           />
-          {queued > 0 && (
-            <span className="shrink-0 text-[10px] text-orange-500 bg-orange-50 px-1.5 py-0.5 rounded-full whitespace-nowrap">
-              {queued} 条排队
-            </span>
-          )}
           {streaming && onStop ? (
             <button
               onClick={onStop}
@@ -73,7 +68,8 @@ export default function InputBar({
           ) : (
             <button
               onClick={handleSend}
-              disabled={!input.trim()}
+              disabled={disabled || !input.trim()}
+              aria-label="发送"
               className="shrink-0 p-2 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-gray-300 text-white rounded-lg transition-colors"
             >
               <Send size={16} />
@@ -81,7 +77,7 @@ export default function InputBar({
           )}
         </div>
         <p className="text-center text-[11px] text-gray-400 mt-2">
-          DeepAgent 智能采购助手 · Shift+Enter 换行 · 点击右上角可切换用户
+          Enter 发送 · Shift + Enter 换行 · 请核对采购信息后再批准
         </p>
       </div>
     </div>
