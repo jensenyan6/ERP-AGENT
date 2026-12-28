@@ -68,6 +68,7 @@ class ContextInjectionMiddleware(AgentMiddleware):
 
     def before_agent(self, state: Any, runtime: Runtime) -> dict[str, Any] | None:
         """在 Agent 执行前加载并缓存当前用户的上下文与偏好。"""
+        self.clear_context(self._get_thread_id(runtime))
         ctx = self._resolve_context(runtime)
         middleware_logger.debug(
             f"Context loaded: thread={self._get_thread_id(runtime)}, "
@@ -76,6 +77,12 @@ class ContextInjectionMiddleware(AgentMiddleware):
         return None
 
     def after_agent(self, state: Any, runtime: Runtime) -> dict[str, Any] | None:
+        try:
+            self._save_context(runtime)
+        finally:
+            self.clear_context(self._get_thread_id(runtime))
+
+    def _save_context(self, runtime: Runtime):
         """Agent 执行后把上下文中的偏好合并回 Store（兜底，按 user_id 隔离）。"""
         if self._store is None:
             return None
@@ -197,7 +204,7 @@ class ContextInjectionMiddleware(AgentMiddleware):
             self._baseline_preferences[thread_id] = prefs.model_dump()
 
         middleware_logger.debug(
-            f"Preferences loaded for tenant={tenant_id} user={user_id}: {prefs.model_dump()}"
+            f"Preferences loaded for tenant={tenant_id} user={user_id}"
         )
         return ctx
 

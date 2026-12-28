@@ -40,7 +40,7 @@ async def _local_worker_loop():
         try:
             await _merge(tenant_id, user_id, updates)
         except Exception as e:
-            middleware_logger.warning(f"Async preference merge failed: {e}")
+            middleware_logger.warning(f"Async preference merge failed: {type(e).__name__}")
         finally:
             _queue.task_done()
 
@@ -48,7 +48,7 @@ async def _local_worker_loop():
 async def _redis_worker_loop():
     while True:
         try:
-            item = await asyncio.to_thread(_redis.brpop, _QUEUE_KEY, 5)
+            item = await _redis.brpop(_QUEUE_KEY, timeout=5)
             if not item:
                 continue
             _, raw = item
@@ -61,11 +61,11 @@ async def _redis_worker_loop():
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            middleware_logger.warning(f"Redis preference worker error: {e}")
+            middleware_logger.warning(f"Redis preference worker error: {type(e).__name__}")
             await asyncio.sleep(1)
 
 
-def ensure_worker(store) -> bool:
+async def ensure_worker(store) -> bool:
     """启动后台 worker（幂等）。返回是否已启动。"""
     global _queue, _worker_task, _store, _redis, _use_redis
     _store = store
@@ -76,16 +76,18 @@ def ensure_worker(store) -> bool:
 
     if REDIS_URL and _redis is None:
         try:
-            import redis
+            import redis.asyncio as redis
 
             _redis = redis.Redis.from_url(
-                REDIS_URL, decode_responses=True, socket_timeout=30, protocol=2
+                REDIS_URL, decode_responses=True, socket_timeout=7, socket_connect_timeout=2, protocol=2
             )
-            _redis.ping()
+            await _redis.ping()
             _use_redis = True
             middleware_logger.info("Preference queue: Redis")
         except Exception as e:
-            middleware_logger.warning(f"Redis preference queue unavailable ({e}), using local queue")
+            middleware_logger.warning(f"Redis preference queue unavailable ({type(e).__name__}), using local queue")
+            if _redis is not None:
+                await _redis.aclose()
             _redis = None
             _use_redis = False
 
@@ -100,7 +102,7 @@ def ensure_worker(store) -> bool:
     return True
 
 
-def enqueue(tenant_id: str, user_id: str, updates: dict[str, Any]) -> bool:
+async def enqueue(tenant_id: str, user_id: str, updates: dict[str, Any]) -> bool:
     """入队（无 worker 或队列满时返回 False，由调用方回退同步处理）。"""
     if not isinstance(updates, dict) or not updates:
         return False
@@ -109,7 +111,7 @@ def enqueue(tenant_id: str, user_id: str, updates: dict[str, Any]) -> bool:
 
     if _use_redis and _redis is not None:
         try:
-            _redis.lpush(
+            await _redis.lpush(
                 _QUEUE_KEY,
                 json.dumps(
                     {"tenant_id": tenant_id or "default", "user_id": user_id, "updates": updates},
@@ -118,7 +120,7 @@ def enqueue(tenant_id: str, user_id: str, updates: dict[str, Any]) -> bool:
             )
             return True
         except Exception as e:
-            middleware_logger.warning(f"Redis enqueue failed: {e}")
+            middleware_logger.warning(f"Redis enqueue failed: {type(e).__name__}")
             return False
 
     if _queue is None:
@@ -132,17 +134,20 @@ def enqueue(tenant_id: str, user_id: str, updates: dict[str, Any]) -> bool:
 
 
 async def stop_worker() -> None:
-    global _worker_task, _redis
+    global _worker_task, _redis, _queue, _store, _use_redis
     if _worker_task is not None and not _worker_task.done():
+        if _queue is not None:
+            try:
+                await asyncio.wait_for(_queue.join(), timeout=5)
+            except asyncio.TimeoutError:
+                middleware_logger.warning("Preference queue did not drain before shutdown")
         _worker_task.cancel()
         try:
             await _worker_task
         except asyncio.CancelledError:
             pass
-    _worker_task = None
+    _worker_task = _queue = _store = None
+    _use_redis = False
     if _redis is not None:
-        try:
-            _redis.close()
-        except Exception:
-            pass
+        await _redis.aclose()
         _redis = None

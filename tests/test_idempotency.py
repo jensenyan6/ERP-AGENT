@@ -1,59 +1,134 @@
 import asyncio
 import json
+from unittest.mock import AsyncMock, Mock
 
-from src.mcp_server import idempotency
+import httpx
+import pytest
+from pymongo.errors import AutoReconnect
 
-
-class FakeIdempotencyStore:
-    def __init__(self):
-        self.data = {}
-
-    def begin(self, key):
-        if key in self.data:
-            status, result = self.data[key]
-            if status == "completed":
-                return "completed", result
-            if status == "in_progress":
-                return "in_progress", None
-        self.data[key] = ("in_progress", None)
-        return "new", None
-
-    def finish(self, key, result):
-        self.data[key] = ("completed", result)
-
-    def fail(self, key, error):
-        self.data[key] = ("failed", error)
+from src.mcp_server import idempotency, trace
+from src.mcp_server.tools import order_tools
+from src.orders import action_digest, normalize_action
 
 
-def test_idempotent_executes_once(monkeypatch):
-    fake = FakeIdempotencyStore()
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_unavailable_store_prevents_write(monkeypatch, order):
+    fake = Mock()
+    fake.begin.side_effect = AutoReconnect("offline")
     monkeypatch.setattr(idempotency, "idempotency_store", fake)
-
-    calls = {"n": 0}
-
-    async def fn():
-        calls["n"] += 1
-        return {"code": 200, "data": {"id": 1}}
-
-    payload = {"orderNumber": "PO1", "orderDetail": [{"partId": 1, "quantity": 1, "unitPrice": 1}]}
-
-    r1 = asyncio.run(idempotency.arun_idempotent("order_create", payload, fn))
-    r2 = asyncio.run(idempotency.arun_idempotent("order_create", payload, fn))
-
-    assert calls["n"] == 1
-    assert r1 == r2
-    assert r1["code"] == 200
+    fn = AsyncMock()
+    result = run(idempotency.arun_idempotent("order_create", order, fn))
+    assert json.loads(result)["code"] == 503
+    fn.assert_not_awaited()
 
 
-def test_idempotent_in_progress_returns_409(monkeypatch):
-    fake = FakeIdempotencyStore()
-    monkeypatch.setattr(idempotency, "idempotency_store", fake)
+def test_idempotent_executes_once_and_isolates_owners(mongo_db, order):
+    fn = AsyncMock(return_value={"code": 200, "data": {"id": 1}})
 
-    key = idempotency.compute_key("order_create", {"a": 1})
-    fake.data[key] = ("in_progress", None)
+    async def submit(tenant, user, payload):
+        trace.bind("trace", tenant, user)
+        return await idempotency.arun_idempotent("order_create", payload, fn)
 
-    async def fn():
-        return {"code": 200}
+    first = run(submit("A", "alice", order))
+    assert run(submit("A", "alice", dict(reversed(list(order.items()))))) == first
+    assert json.loads(run(submit("A", "bob", order)))["code"] == 409
+    assert json.loads(run(submit("A", "alice", {**order, "supplierId": 2})))["code"] == 409
+    assert fn.await_count == 1
+    assert run(submit("B", "alice", order)) == first
+    assert fn.await_count == 2
 
-    result = asyncio.run(idempotency.arun_idempotent("order_create", {"a": 1}, fn))
-    assert json.loads(result)["code"] == 409
+
+def test_concurrent_retry_only_one_writer(mongo_db, order):
+    async def scenario():
+        trace.bind("req", "t", "u")
+        rejected = AsyncMock(return_value={"code": 422})
+        assert (await idempotency.arun_idempotent("order_create", order, rejected))["code"] == 422
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def send():
+            calls.append(True)
+            started.set()
+            await release.wait()
+            return {"code": 200}
+
+        async def attempt():
+            return await idempotency.arun_idempotent("order_create", order, send)
+
+        tasks = [asyncio.create_task(attempt()) for _ in range(16)]
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert json.loads(await attempt())["code"] == 409
+        release.set()
+        results = await asyncio.gather(*tasks)
+        assert len(calls) == 1
+        assert {"code": 200} in results
+        assert mongo_db.erp_write_requests.find_one()["status"] == "completed"
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("response", [{"code": 500}, {"invalid": True}, httpx.ReadTimeout("lost ack")])
+def test_uncertain_result_requires_reconciliation(mongo_db, response, order):
+    fn = AsyncMock(side_effect=[response])
+
+    async def scenario():
+        for _ in range(2):
+            result = await idempotency.arun_idempotent("order_create", order, fn)
+            assert json.loads(result)["code"] == 503
+        fn.assert_awaited_once()
+
+    run(scenario())
+    record = mongo_db.erp_write_requests.find_one()
+    assert record["status"] == "unknown" and "expires_at" not in record
+
+
+def test_update_and_status_enforce_approval_and_transition(monkeypatch, mongo_db):
+    client = Mock()
+    client.get = AsyncMock(return_value={"code": 200, "data": {"status": 1}})
+    client.patch = AsyncMock(return_value={"code": 200})
+    client.put = AsyncMock(return_value={"code": 200})
+    monkeypatch.setattr(order_tools, "erp_client", client)
+
+    async def send(name, args, approved=None):
+        digest = action_digest(name, normalize_action(name, approved or args))
+        trace.bind("request", "tenant", "alice", digest, (digest,))
+        return json.loads(await order_tools._write(name, args))["code"]
+
+    change = {"id": 9, "status": 2}
+    assert run(send("order_update_status", change, {**change, "id": 10})) == 403
+    assert run(send("order_update_status", {**change, "status": 4})) == 409
+    for _ in range(2):
+        assert run(send("order_update_status", change)) == 200
+        assert run(send("order_update", {"id": 9, "order_data": '{"remark":"test"}'})) == 200
+    client.patch.assert_awaited_once_with("/api/orders/update-status/9", params={"status": 2})
+    client.put.assert_awaited_once_with("/api/orders/update/9", json_data={"remark": "test"})
+
+
+def test_production_requires_database_approval_even_with_headers(mongo_db, monkeypatch, order):
+    monkeypatch.setattr(idempotency, "APP_ENV", "prod")
+    send = AsyncMock(return_value={"code": 200})
+    digest = action_digest("order_create", order)
+    trace.bind("req", "tenant", "buyer", "approval", (digest,))
+    mongo_db.approval_audit.insert_one({
+        "tenant_id": "other", "user_id": "buyer", "trace_id": "req", "interrupt_id": "approval",
+        "actions": [{"decision": "approve", "digest": digest}],
+    })
+    response = run(idempotency.arun_idempotent("order_create", order, send))
+    assert json.loads(response)["code"] == 403
+    send.assert_not_awaited()
+    assert not mongo_db.erp_write_requests.count_documents({})
+
+
+@pytest.mark.parametrize("current", [[], {"code": 200, "success": False, "data": {"status": 0}}])
+def test_unconfirmed_current_status_blocks_patch(mongo_db, monkeypatch, current):
+    client = Mock(get=AsyncMock(return_value=current), patch=AsyncMock())
+    monkeypatch.setattr(order_tools, "erp_client", client)
+    args = {"id": 9, "status": 1}
+    digest = action_digest("order_update_status", args)
+    trace.bind("request", "tenant", "buyer", "approval", (digest,))
+    result = run(order_tools._write("order_update_status", args))
+    assert json.loads(result)["code"] == 412
+    client.patch.assert_not_awaited()

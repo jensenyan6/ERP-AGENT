@@ -21,12 +21,14 @@
 - 超时回收闲置沙箱（默认 30 分钟）
 """
 import time
+import uuid
+import hashlib
 import threading
 from typing import Dict, Optional
 from datetime import datetime, timedelta
 
 from .custom_opensandbox import CustomOpenSandbox
-from .sandbox_setup import create_and_setup_sandbox, SandboxConfig, create_secure_sandbox
+from .sandbox_setup import SandboxConfig, create_secure_sandbox
 from ..log_utils import sandbox_logger
 from ..config import (
     SANDBOX_IMAGE,
@@ -36,13 +38,10 @@ from ..config import (
     SANDBOX_WARM_POOL_SIZE,
     SANDBOX_IDLE_TIMEOUT_MIN,
 )
-from ..config import (
-    SANDBOX_IDLE_TIMEOUT_MIN,
-    SANDBOX_NETWORK_MODE,
-    SANDBOX_READ_ONLY,
-    SANDBOX_WARM_POOL_SIZE,
-    SANDBOX_RUNTIME,
-)
+
+
+def _owner_marker(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 # ============================================================
@@ -141,6 +140,7 @@ class SandboxManager:
 
         # --- 核心状态 ---
         self._entries: Dict[str, SandboxEntry] = {}   # container_name → entry
+        self._active_runs: Dict[str, int] = {}
         self._user_map: Dict[str, str] = {}           # user_id → container_name
 
         # --- 配置 ---
@@ -200,8 +200,7 @@ class SandboxManager:
     def _create_warm_container(self) -> SandboxEntry:
         """创建一个预热容器"""
         # 生成唯一容器名
-        ts = int(time.time() * 1000) % 100000
-        name = f"erp-sandbox-warm-{ts}"
+        name = f"erp-sandbox-warm-{uuid.uuid4().hex}"
 
         config = SandboxConfig(
             name=name,
@@ -313,11 +312,11 @@ class SandboxManager:
 
     def _create_for_user(self, user_id: str) -> CustomOpenSandbox:
         """为用户创建新容器"""
-        safe_user_id = "".join(c if c.isalnum() else "_" for c in user_id)
-        name = f"erp-sandbox-{safe_user_id}-{int(time.time()) % 10000}"
+        name = f"erp-sandbox-{uuid.uuid4().hex}"
 
         config = SandboxConfig(
             name=name,
+            owner_marker=_owner_marker(user_id),
             runtimes=["python"],
             read_only=SANDBOX_READ_ONLY,
             network_mode=SANDBOX_NETWORK_MODE,
@@ -382,7 +381,7 @@ class SandboxManager:
             doc = db.sandbox_cache.find_one({"user_id": user_id})
             client.close()
 
-            if not doc:
+            if not doc or not doc.get("container_id"):
                 return None
 
             container_name = doc.get("container_name", "")
@@ -394,6 +393,11 @@ class SandboxManager:
             docker_client = docker.from_env()
             try:
                 container = docker_client.containers.get(container_name)
+                # 旧版缓存可能指向共享容器，不得连接或销毁未核实归属的容器。
+                if (container.id != doc.get("container_id")
+                        or container.labels.get("erp-agent.owner") != _owner_marker(user_id)):
+                    sandbox_logger.warning("Ignoring unverified sandbox mapping")
+                    return None
                 if container.status == "running":
                     sandbox = CustomOpenSandbox(container_name=container_name)
                     entry = SandboxEntry(
@@ -479,11 +483,39 @@ class SandboxManager:
                     pass
             self._entries.clear()
             self._user_map.clear()
+            self._active_runs.clear()
         sandbox_logger.info("All sandboxes destroyed")
 
     # ============================================================
     # 超时回收
     # ============================================================
+
+    def start_run(self, key: str, proxy):
+        """活动流禁止回收。长时间闲置后重新绑定已释放的容器。"""
+        with self._lock:
+            self._active_runs[key] = self._active_runs.get(key, 0) + 1
+            name = self._user_map.get(key)
+            entry = self._entries.get(name)
+            if entry:
+                entry.touch()
+        try:
+            backend = entry.sandbox if entry else self.get_sandbox(key)
+            if proxy.backend is not backend:
+                proxy.replace_backend(backend)
+        except BaseException:
+            self.finish_run(key)
+            raise
+
+    def finish_run(self, key: str):
+        with self._lock:
+            count = self._active_runs.get(key, 0)
+            if count > 1:
+                self._active_runs[key] = count - 1
+            else:
+                self._active_runs.pop(key, None)
+            entry = self._entries.get(self._user_map.get(key))
+            if entry:
+                entry.touch()
 
     def cleanup_idle_sandboxes(self):
         """回收超时的空闲沙箱"""
@@ -492,7 +524,7 @@ class SandboxManager:
             for entry in list(self._entries.values()):
                 if entry.state in (SandboxState.CLAIMED, SandboxState.CACHED):
                     idle_time = now - entry.last_active_at
-                    if idle_time > self._idle_timeout:
+                    if idle_time > self._idle_timeout and entry.user_id not in self._active_runs:
                         sandbox_logger.info(
                             f"Reclaiming idle sandbox: {entry.container_name} "
                             f"(idle {idle_time.total_seconds()/60:.0f}min)"

@@ -11,10 +11,14 @@ AgentLoader：按 (tenant_id, user_id) 管理 Agent 实例与会话持久化。
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import uuid
 from collections import OrderedDict
 from datetime import datetime
-from typing import Optional
+from weakref import WeakValueDictionary
+
+from fastapi import HTTPException
+from pymongo.errors import DuplicateKeyError
 
 from ..agent.config import MAX_AGENTS_CACHE, SANDBOX_MODE, SANDBOX_SHARED
 from ..agent.log_utils import web_logger
@@ -22,14 +26,8 @@ from ..agent.schema import ConversationRecord, DisplayMessage
 from .web_config import get_db
 
 
-def _tenant_filter(tenant_id: str, base: dict | None = None) -> dict:
-    """默认租户兼容旧数据（旧文档没有 tenant_id 字段）。"""
-    query = dict(base or {})
-    if (tenant_id or "default") == "default":
-        query["$or"] = [{"tenant_id": "default"}, {"tenant_id": {"$exists": False}}]
-    else:
-        query["tenant_id"] = tenant_id
-    return query
+def owner_filter(tenant_id: str, user_id: str, thread_id: str) -> dict:
+    return {"tenant_id": tenant_id, "user_id": user_id, "thread_id": thread_id}
 
 
 class AgentLoader:
@@ -38,7 +36,7 @@ class AgentLoader:
     def __init__(self):
         self._initialized = False
         self._agents: "OrderedDict[str, dict]" = OrderedDict()
-        self._key_locks: dict[str, asyncio.Lock] = {}
+        self._key_locks = WeakValueDictionary()
         self._lock = asyncio.Lock()
         self._checkpointer = None
         self._store = None
@@ -59,9 +57,10 @@ class AgentLoader:
         from .mongodb_store import MongoDBStore
         from .web_config import MONGODB_URI, MONGODB_DB_NAME
 
-        self._mongo_client = MongoClient(MONGODB_URI)
-        self._checkpointer = MongoDBSaver(self._mongo_client)
-        self._store = MongoDBStore(
+        self._mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
+        self._checkpointer = await asyncio.to_thread(MongoDBSaver, self._mongo_client, db_name=MONGODB_DB_NAME)
+        self._store = await asyncio.to_thread(
+            MongoDBStore,
             uri=MONGODB_URI,
             db_name=MONGODB_DB_NAME,
             collection_name="langgraph_store",
@@ -72,7 +71,9 @@ class AgentLoader:
         # 异步偏好抽取 worker（生产可替换为 Redis/MQ）
         try:
             from ..agent.memory.preference_worker import ensure_worker
-            ensure_worker(self._store)
+            from ..agent.config import ASYNC_PREFERENCE
+            if ASYNC_PREFERENCE:
+                await ensure_worker(self._store)
         except Exception as e:
             web_logger.warning(f"Preference worker not started: {e}")
 
@@ -97,8 +98,14 @@ class AgentLoader:
             await db.approval_audit.create_index(
                 [("tenant_id", 1), ("user_id", 1), ("created_at", -1)]
             )
-        except Exception as e:
-            web_logger.warning(f"Failed to create indexes: {e}")
+            await db.approval_audit.create_index(
+                [("tenant_id", 1), ("user_id", 1), ("thread_id", 1), ("created_at", -1)]
+            )
+            await db.approval_audit.create_index("interrupt_id")
+            await db.conversation_leases.create_index("expires_at", expireAfterSeconds=0)
+        except Exception:
+            web_logger.error("Required MongoDB indexes could not be initialized")
+            raise
 
     async def get_agent(
         self,
@@ -154,6 +161,7 @@ class AgentLoader:
                     old_key, _old_entry = self._agents.popitem(last=False)
                     web_logger.info(f"Agent cache evicted: {old_key}")
             return entry
+
     @staticmethod
     def _release_sandbox(key: str) -> None:
         """仅 managed 模式销毁独立沙箱；共享容器不能销毁。"""
@@ -169,13 +177,36 @@ class AgentLoader:
     def _get_cached(self, tenant_id: str, user_id: str) -> dict | None:
         return self._agents.get(f"{tenant_id}:{user_id}")
 
-    def activate(self, tenant_id: str, user_id: str):
+    @asynccontextmanager
+    async def active_run(self, identity, entry):
+        """将租户沙箱的使用周期绑定至响应流，防止空闲回收中断长任务。"""
+        backend = entry.get("sandbox")
+        manager = None
+        if backend is not None and SANDBOX_MODE == "managed" and not SANDBOX_SHARED:
+            from ..agent.backends.sandbox_manager import sandbox_manager
+            manager = sandbox_manager
+            key_lock = self._key_locks.setdefault(identity.key, asyncio.Lock())
+            async with key_lock:
+                start = asyncio.create_task(asyncio.to_thread(manager.start_run, identity.key, backend))
+                try:
+                    await asyncio.shield(start)
+                except asyncio.CancelledError:
+                    await start
+                    await asyncio.to_thread(manager.finish_run, identity.key)
+                    raise
+        token = self.activate(identity.tenant_id, identity.user_id, entry=entry)
+        try:
+            yield
+        finally:
+            self.deactivate(token)
+            if manager is not None:
+                await asyncio.shield(asyncio.to_thread(manager.finish_run, identity.key))
+
+    def activate(self, tenant_id: str, user_id: str, *, entry=None):
         """把当前请求绑定到该用户沙箱（ContextVar），返回 reset token。"""
-        entry = self._get_cached(tenant_id, user_id)
-        if not entry or entry.get("sandbox") is None:
-            return None
+        entry = entry if entry is not None else self._get_cached(tenant_id, user_id)
         from ..agent.backends.sandbox_holder import set_sandbox
-        return set_sandbox(entry["sandbox"])
+        return set_sandbox((entry or {}).get("sandbox"))
 
     def bind_sandbox(self, tenant_id: str, user_id: str, sandbox):
         """main_agent 创建时把沙箱登记到对应缓存项。"""
@@ -219,163 +250,93 @@ class AgentLoader:
     def generate_thread_id(self) -> str:
         return str(uuid.uuid4())
 
-    async def save_display_messages(
-        self,
-        thread_id: str,
-        messages: list,
-        tenant_id: str = "default",
-        user_id: str = "default_user",
-    ):
-        normalized = []
-        for msg in messages:
-            if isinstance(msg, dict):
-                try:
-                    normalized.append(DisplayMessage(**msg).model_dump(exclude_none=True))
-                except Exception:
-                    normalized.append(msg)
-            else:
-                normalized.append(msg)
+    async def open_conversation(self, thread_id: str, identity, message: str):
+        """首轮开始前原子确定归属。后续对话保留原始标题。"""
+        db = get_db()
+        owner = owner_filter(identity.tenant_id, identity.user_id, thread_id)
+        record = ConversationRecord(
+            **owner, username=identity.username,
+            title=message.strip()[:32] + ("…" if len(message.strip()) > 32 else ""),
+        )
+        # 兼容旧版本首轮中断仅写入展示消息的情况，禁止其他用户认领。
+        orphan = await db.display_messages.find_one(
+            {"tenant_id": identity.tenant_id, "thread_id": thread_id}, {"user_id": 1}
+        )
+        if orphan and orphan.get("user_id") != identity.user_id:
+            raise HTTPException(404, "会话不存在")
+        try:
+            await db.conversations.update_one(
+                owner, {"$setOnInsert": record.model_dump()}, upsert=True
+            )
+        except DuplicateKeyError:
+            raise HTTPException(404, "会话不存在") from None
 
+    async def require_conversation(self, thread_id: str, tenant_id: str, user_id: str) -> dict:
+        doc = await get_db().conversations.find_one(
+            owner_filter(tenant_id, user_id, thread_id), {"_id": 0}
+        )
+        if not doc:
+            raise HTTPException(404, "会话不存在")
+        return doc
+
+    async def save_display_messages(self, thread_id: str, messages: list, tenant_id: str, user_id: str):
+        owner = owner_filter(tenant_id, user_id, thread_id)
+        normalized = [DisplayMessage.model_validate(m).model_dump(exclude_none=True) for m in messages]
+        now = datetime.now().isoformat()
         db = get_db()
         await db.display_messages.update_one(
-            {"tenant_id": tenant_id, "thread_id": thread_id},
-            {
-                "$set": {
-                    "tenant_id": tenant_id,
-                    "thread_id": thread_id,
-                    "user_id": user_id,
-                    "messages": normalized,
-                    "updated_at": datetime.now().isoformat(),
-                }
-            },
-            upsert=True,
+            owner, {"$set": {"messages": normalized, "updated_at": now}}, upsert=True
         )
+        await db.conversations.update_one(owner, {"$set": {"updated_at": now}})
 
-    async def get_display_messages(
-        self, thread_id: str, tenant_id: str = "default"
-    ) -> list:
-        db = get_db()
-        doc = await db.display_messages.find_one(
-            _tenant_filter(tenant_id, {"thread_id": thread_id})
+    async def get_display_messages(self, thread_id: str, tenant_id: str, user_id: str) -> list:
+        doc = await get_db().display_messages.find_one(
+            owner_filter(tenant_id, user_id, thread_id), {"messages": 1}
         )
         return doc.get("messages", []) if doc else []
 
-    async def save_conversation(
-        self,
-        thread_id: str,
-        user_id: str,
-        title: str = "新对话",
-        username: str = "用户",
-        tenant_id: str = "default",
-    ):
-        record = ConversationRecord(
-            tenant_id=tenant_id,
-            thread_id=thread_id,
-            user_id=user_id,
-            username=username,
-            title=title,
-        )
-        db = get_db()
-        await db.conversations.update_one(
-            {"tenant_id": tenant_id, "thread_id": record.thread_id},
-            {
-                "$set": {
-                    "tenant_id": tenant_id,
-                    "user_id": record.user_id,
-                    "username": record.username,
-                    "title": record.title,
-                    "updated_at": datetime.now().isoformat(),
-                },
-                "$setOnInsert": {"created_at": record.created_at},
-            },
-            upsert=True,
-        )
-
-    async def get_conversation(
-        self, thread_id: str, tenant_id: str = "default"
-    ) -> dict | None:
-        db = get_db()
-        doc = await db.conversations.find_one(
-            _tenant_filter(tenant_id, {"thread_id": thread_id})
-        )
-        if doc and "_id" in doc:
-            doc["_id"] = str(doc["_id"])
-        return doc
-
-    async def get_conversations(
-        self, user_id: str, tenant_id: str = "default"
-    ) -> list:
-        db = get_db()
-        cursor = db.conversations.find(
-            _tenant_filter(tenant_id, {"user_id": user_id})
+    async def get_conversations(self, user_id: str, tenant_id: str = "default") -> list:
+        cursor = get_db().conversations.find(
+            {"tenant_id": tenant_id, "user_id": user_id},
+            {"_id": 0, "thread_id": 1, "title": 1, "created_at": 1, "updated_at": 1, "pending": 1},
         ).sort("updated_at", -1)
-        conversations = []
-        async for doc in cursor:
-            doc["_id"] = str(doc["_id"])
-            conversations.append(doc)
-        return conversations
+        return [doc async for doc in cursor]
 
-    async def delete_conversation(
-        self, thread_id: str, tenant_id: str = "default", user_id: str = "default_user"
-    ):
-        db = get_db()
-        await db.conversations.delete_many(_tenant_filter(tenant_id, {"thread_id": thread_id}))
-        await db.display_messages.delete_many(_tenant_filter(tenant_id, {"thread_id": thread_id}))
-        await db.harness_traces.delete_many(_tenant_filter(tenant_id, {"thread_id": thread_id}))
-
+    async def delete_conversation(self, thread_id: str, tenant_id: str, user_id: str):
+        owner = owner_filter(tenant_id, user_id, thread_id)
+        await self.require_conversation(thread_id, tenant_id, user_id)
         if self._checkpointer is not None:
-            try:
-                checkpoint_id = self.checkpoint_thread_id(tenant_id, user_id, thread_id)
-                await self._checkpointer.adelete_thread(checkpoint_id)
-            except Exception as e:
-                web_logger.warning(f"Failed to delete checkpoints for {thread_id}: {e}")
-
-    async def save_harness_trace(
-        self, thread_id: str, trace: list, tenant_id: str = "default"
-    ):
+            checkpoint_id = self.checkpoint_thread_id(tenant_id, user_id, thread_id)
+            await self._checkpointer.adelete_thread(checkpoint_id)
         db = get_db()
-        await db.harness_traces.update_one(
-            {"tenant_id": tenant_id, "thread_id": thread_id},
-            {
-                "$set": {
-                    "tenant_id": tenant_id,
-                    "thread_id": thread_id,
-                    "trace": trace,
-                    "updated_at": datetime.now().isoformat(),
-                }
-            },
+        await db.display_messages.delete_one(owner)
+        await db.harness_traces.delete_one(owner)
+        await db.conversations.delete_one(owner)
+
+    async def save_harness_trace(self, thread_id: str, trace: list, tenant_id: str, user_id: str):
+        await get_db().harness_traces.update_one(
+            owner_filter(tenant_id, user_id, thread_id),
+            {"$set": {"trace": trace, "updated_at": datetime.now().isoformat()}},
             upsert=True,
         )
 
     async def save_approval_audit(
-        self,
-        thread_id: str,
-        tenant_id: str,
-        user_id: str,
-        resume_data: dict,
-        trace_id: str = "",
+        self, thread_id: str, tenant_id: str, user_id: str, trace_id: str, summary: dict
     ):
-        """记录人工审批/补充信息动作，便于审计。"""
-        try:
-            db = get_db()
-            await db.approval_audit.insert_one(
-                {
-                    "tenant_id": tenant_id,
-                    "user_id": user_id,
-                    "thread_id": thread_id,
-                    "trace_id": trace_id,
-                    "resume_data": resume_data,
-                    "created_at": datetime.now().isoformat(),
-                }
-            )
-        except Exception as e:
-            web_logger.warning(f"Failed to write approval audit: {e}")
+        """只记决策、操作与摘要。审计写入失败时不执行决策。"""
+        await get_db().approval_audit.insert_one({
+            **owner_filter(tenant_id, user_id, thread_id),
+            "trace_id": trace_id,
+            **summary,
+            "created_at": datetime.now().isoformat(),
+        })
 
     async def close(self):
         """关闭资源（managed 模式销毁独立沙箱，共享容器保留）。"""
         for key in list(self._agents.keys()):
-            self._release_sandbox(key)
+            await asyncio.to_thread(self._release_sandbox, key)
         self._agents.clear()
+        self._initialized = False
         try:
             if self._store is not None:
                 self._store.close()

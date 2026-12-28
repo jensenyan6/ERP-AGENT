@@ -13,10 +13,17 @@ from dataclasses import dataclass
 from typing import Optional
 
 import jwt
-from fastapi import Header, HTTPException, Request, status
+from fastapi import Depends, Header, HTTPException, Request, status
 
 from ..agent.config import (
     APP_ENV,
+    ALLOWED_ORIGINS,
+    MCP_AUTH_TOKEN,
+    SANDBOX_MODE,
+    SANDBOX_SHARED,
+    SANDBOX_READ_ONLY,
+    SANDBOX_NETWORK_MODE,
+
     AUTH_MODE,
     DEFAULT_TENANT,
     DEFAULT_USER,
@@ -24,6 +31,7 @@ from ..agent.config import (
     JWT_SECRET,
     JWT_TTL_SECONDS,
 )
+from ..identity import valid_id
 from ..agent.log_utils import web_logger
 from ..agent.observability import bind_identity
 
@@ -42,11 +50,31 @@ class Identity:
 
 def validate_security_config() -> None:
     """生产环境启动前校验安全配置，配置不安全时拒绝启动。"""
-    if APP_ENV == "prod" and AUTH_MODE != "jwt":
-        raise RuntimeError("APP_ENV=prod 时必须设置 AUTH_MODE=jwt，禁止无鉴权上线")
-    if AUTH_MODE == "jwt" and JWT_SECRET == "dev-insecure-secret-change-me-32chars-min":
-        if APP_ENV == "prod":
-            raise RuntimeError("生产环境必须设置 JWT_SECRET，不能使用默认值")
+    if APP_ENV not in {"dev", "prod"} or AUTH_MODE not in {"dev", "jwt"}:
+        raise RuntimeError("APP_ENV 或 AUTH_MODE 配置错误")
+    if APP_ENV != "prod":
+        return
+    if AUTH_MODE != "jwt":
+        raise RuntimeError("生产环境必须配置 JWT")
+    if len(JWT_SECRET.strip()) < 32 or JWT_SECRET in {
+        "dev-insecure-secret-change-me-32chars-min", "please-change-to-a-long-random-secret",
+    }:
+        raise RuntimeError("请使用独立生成的 JWT_SECRET（至少 32 字符）")
+    if len(MCP_AUTH_TOKEN.strip()) < 32 or MCP_AUTH_TOKEN == JWT_SECRET:
+        raise RuntimeError("MCP_AUTH_TOKEN 必须独立配置且至少 32 字符")
+    if not ALLOWED_ORIGINS or "*" in ALLOWED_ORIGINS:
+        raise RuntimeError("生产环境必须指定 ALLOWED_ORIGINS")
+    if SANDBOX_MODE != "managed" or SANDBOX_SHARED or not SANDBOX_READ_ONLY or SANDBOX_NETWORK_MODE != "none":
+        raise RuntimeError("生产环境必须启用独立、只读、断网的 managed 沙箱")
+
+
+def _validate_identity(tenant, user):
+    if not valid_id(tenant) or not valid_id(user):
+        raise HTTPException(status_code=401, detail="无效的租户或用户标识")
+
+
+def can_approve(identity: Identity) -> bool:
+    return AUTH_MODE == "dev" or bool({"procurement_approver", "admin"}.intersection(identity.roles))
 
 
 def create_token(
@@ -57,6 +85,7 @@ def create_token(
     ttl_seconds: int | None = None,
 ) -> str:
     """签发 JWT（HS256），用于测试或对接统一登录服务。"""
+    _validate_identity(tenant_id, user_id)
     now = int(time.time())
     payload = {
         "sub": user_id,
@@ -64,25 +93,27 @@ def create_token(
         "username": username,
         "roles": list(roles),
         "iat": now,
-        "exp": now + int(ttl_seconds or JWT_TTL_SECONDS),
+        "exp": now + int(JWT_TTL_SECONDS if ttl_seconds is None else ttl_seconds),
     }
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
 def decode_token(token: str) -> Identity:
     try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        payload = jwt.decode(
+            token, JWT_SECRET, algorithms=[JWT_ALGORITHM],
+            options={"require": ["exp", "iat", "sub", "tenant_id"]},
+        )
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="token 已过期")
-    except jwt.InvalidTokenError as e:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"token 无效: {e}")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="token 无效") from None
 
-    tenant_id = str(payload.get("tenant_id") or "")
-    user_id = str(payload.get("sub") or "")
-    if not tenant_id or not user_id:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="token 缺少 tenant_id/sub")
-
-    roles = payload.get("roles") or ["user"]
+    tenant_id, user_id = payload["tenant_id"], payload["sub"]
+    _validate_identity(tenant_id, user_id)
+    roles = payload.get("roles", ["user"])
+    if not isinstance(roles, list) or not all(isinstance(item, str) for item in roles):
+        raise HTTPException(status_code=401, detail="无效的角色声明")
     return Identity(
         tenant_id=tenant_id,
         user_id=user_id,
@@ -99,7 +130,7 @@ async def get_identity(
     x_username: Optional[str] = Header(default=None),
 ) -> Identity:
     """FastAPI 依赖：解析并返回当前请求身份。"""
-    if AUTH_MODE == "jwt":
+    if AUTH_MODE == "jwt" or authorization:
         if not authorization or not authorization.lower().startswith("bearer "):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -117,50 +148,16 @@ async def get_identity(
         user_id=x_user_id or DEFAULT_USER,
         username=x_username or "用户",
     )
+    _validate_identity(identity.tenant_id, identity.user_id)
     request.state.identity = identity
     bind_identity(identity.tenant_id, identity.user_id, getattr(request.state, "trace_id", None))
     return identity
 
 
-def apply_dev_identity(
-    identity: Identity,
-    user_id: str | None = None,
-    username: str | None = None,
-) -> Identity:
-    """开发模式兼容：允许用请求体里的 user_id/username 模拟用户（生产模式忽略）。"""
-    if AUTH_MODE != "dev":
-        return identity
-    if not user_id and not username:
-        return identity
-
-    # header 显式指定身份时优先；只有默认身份才允许请求体覆盖（兼容旧前端）
-    final_user = identity.user_id
-    if identity.user_id in ("", DEFAULT_USER) and user_id:
-        final_user = user_id
-    final_name = identity.username
-    if identity.username in ("", "用户") and username:
-        final_name = username
-
-    if final_user == identity.user_id and final_name == identity.username:
-        return identity
-
-    new_identity = Identity(
-        tenant_id=identity.tenant_id,
-        user_id=final_user,
-        username=final_name,
-        roles=identity.roles,
-    )
-    bind_identity(new_identity.tenant_id, new_identity.user_id)
-    return new_identity
-
-
 def require_roles(*roles: str):
     """生成一个要求指定角色的依赖（示例：require_roles('admin')）。"""
 
-    async def _checker(identity: Identity = None) -> Identity:  # type: ignore[assignment]
-        # FastAPI 依赖注入无法直接嵌套带参 Depends，这里保留为扩展点
-        if identity is None:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未认证")
+    async def _checker(identity: Identity = Depends(get_identity)) -> Identity:
         if not set(roles).intersection(identity.roles):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="权限不足")
         return identity

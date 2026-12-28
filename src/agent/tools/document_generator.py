@@ -17,18 +17,16 @@ import os
 import json
 import csv
 import io
-from pathlib import Path
 from datetime import datetime
 from langchain_core.tools import tool
 
 from ..log_utils import agent_logger
-from ..backends.sandbox_holder import get_sandbox, has_sandbox
+from ..backends.sandbox_holder import get_sandbox
+from ...downloads import publish, validate_filename
 from ..observability import current_tenant_id, current_user_id
 
 # 沙箱内输出目录
 SANDBOX_OUTPUT_DIR = "/workspace/output"
-# 本地回退目录
-LOCAL_DOWNLOAD_DIR = Path(__file__).parent.parent.parent / "download"
 
 
 @tool
@@ -219,6 +217,7 @@ def _generate_text(title: str, content: str, filename: str) -> str:
 
 def _write_to_sandbox_or_local(filename: str, content: str, title: str, format_name: str) -> str:
     """核心写入逻辑：优先写入沙箱，回退到本地"""
+    validate_filename(filename)
     sandbox = get_sandbox()
 
     if sandbox is not None:
@@ -243,25 +242,15 @@ def _write_to_sandbox_or_local(filename: str, content: str, title: str, format_n
         except Exception as e:
             agent_logger.warning(f"Sandbox write failed ({e}), falling back to local")
 
-    # 回退：写入本地（仍按 tenant/user 隔离）
-    target_dir = (
-        LOCAL_DOWNLOAD_DIR
-        / (current_tenant_id() or "default")
-        / (current_user_id() or "default_user")
-    )
-    target_dir.mkdir(parents=True, exist_ok=True)
-    file_path = target_dir / filename
-    file_path.write_text(content, encoding="utf-8")
-    file_size = file_path.stat().st_size
-    download_url = f"http://localhost:8000/api/download/{file_path.name}"
-
-    agent_logger.info(f"Document generated locally: {file_path.name} ({file_size} bytes)")
+    body = content.encode("utf-8")
+    download_url = publish(current_tenant_id(), current_user_id(), filename, body)
+    file_size = len(body)
     return (
         f"✅ 文档生成成功\n"
         f"标题: {title}\n"
         f"格式: {format_name}\n"
         f"文件大小: {file_size / 1024:.1f} KB\n"
-        f"下载链接: {download_url}"
+        f"[下载 {filename}]({download_url})"
     )
 
 

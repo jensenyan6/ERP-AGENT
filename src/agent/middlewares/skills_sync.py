@@ -25,6 +25,7 @@ from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware, Runtime
 from ..log_utils import middleware_logger
+from ..skill_catalog import published_file, published_guides
 
 
 class SkillsSyncMiddleware(AgentMiddleware):
@@ -79,20 +80,8 @@ class SkillsSyncMiddleware(AgentMiddleware):
 
     def _validate_local_skills(self):
         """校验本地技能文件完整性"""
-        skill_count = 0
-        for skill_md in self._skills_dir.rglob("SKILL.md"):
-            skill_count += 1
-            skill_dir = skill_md.parent
-            # 验证 skill 目录结构
-            has_scripts = any(skill_dir.glob("*.py"))
-            has_deps = (skill_dir / "requirements.txt").exists()
-            middleware_logger.debug(
-                f"Skill validated: {skill_dir.name} "
-                f"(scripts={has_scripts}, deps={has_deps})"
-            )
-        middleware_logger.info(
-            f"Skills validated: {skill_count} skills in {self._skills_dir}"
-        )
+        count = sum(1 for _ in published_guides(self._skills_dir))
+        middleware_logger.debug("Published procurement guides: %d", count)
 
     def _sync_to_sandbox(self):
         """
@@ -107,12 +96,17 @@ class SkillsSyncMiddleware(AgentMiddleware):
         """
         if not self._sandbox_backend:
             return
+        sandbox_id = self._sandbox_backend.id
+        if getattr(self, "_synced_id", None) != sandbox_id:
+            self._file_hashes.clear()
+            self._last_synced_files.clear()
+            self._synced_id = sandbox_id
 
         # 扫描本地文件
         current_files: dict[str, str] = {}  # rel_path → hash
         for file_path in self._skills_dir.rglob("*"):
-            if file_path.is_file() and not self._should_skip(file_path):
-                rel_path = str(file_path.relative_to(self._skills_dir))
+            if published_file(self._skills_dir, file_path):
+                rel_path = file_path.relative_to(self._skills_dir).as_posix()
                 file_hash = self._compute_hash(file_path)
                 current_files[rel_path] = file_hash
 
@@ -120,7 +114,7 @@ class SkillsSyncMiddleware(AgentMiddleware):
 
         # === 增量上传变更文件 ===
         uploaded = 0
-        for rel_path, file_hash in current_files.items():
+        for rel_path, file_hash in list(current_files.items()):
             if self._file_hashes.get(rel_path) != file_hash:
                 try:
                     file_path = self._skills_dir / rel_path
@@ -134,6 +128,7 @@ class SkillsSyncMiddleware(AgentMiddleware):
                     self._sandbox_backend.write_file(remote_path, content)
                     uploaded += 1
                 except Exception as e:
+                    current_files.pop(rel_path)
                     middleware_logger.error(f"Failed to sync {rel_path}: {e}")
 
         # === 清理已删除的文件 ===
@@ -145,6 +140,7 @@ class SkillsSyncMiddleware(AgentMiddleware):
                 self._sandbox_backend.rm(remote_path)
                 deleted += 1
             except Exception as e:
+                current_file_set.add(rel_path)
                 middleware_logger.warning(f"Failed to remove {rel_path}: {e}")
 
         # === 更新缓存 ===

@@ -36,6 +36,7 @@ class SandboxConfig:
     # --- 基础 ---
     image: str = SANDBOX_IMAGE
     name: str = "erp-sandbox"
+    owner_marker: str = ""
     work_dir: str = SANDBOX_WORK_DIR
 
     # --- 安全防护 ---
@@ -90,20 +91,10 @@ def create_secure_sandbox(config: SandboxConfig | None = None) -> CustomOpenSand
 
     seccomp_path = config.seccomp_path or _BUILTIN_SECCOMP
     seccomp_profile = None
-    if config.use_seccomp and Path(seccomp_path).exists():
-        with open(seccomp_path, "r") as f:
-            seccomp_profile = f.read()
-
+    if config.use_seccomp:
+        # Docker SDK 接受 profile 的 JSON 内容，主机路径仅适用于 docker CLI。
+        seccomp_profile = json.dumps(json.loads(Path(seccomp_path).read_text(encoding="utf-8")))
     client = docker.from_env()
-
-    # 检查容器是否已存在，存在则先移除
-    try:
-        existing = client.containers.get(config.name)
-        sandbox_logger.info(f"Removing existing container: {config.name}")
-        existing.stop(timeout=3)
-        existing.remove(force=True)
-    except docker.errors.NotFound:
-        pass
 
     # 构建安全参数
     host_config_kwargs = {
@@ -129,13 +120,11 @@ def create_secure_sandbox(config: SandboxConfig | None = None) -> CustomOpenSand
     # Capability 安全
     if config.drop_all_caps:
         host_config_kwargs["cap_drop"] = ["ALL"]
-        # 仅添加运行必需的最小 Capability
-        host_config_kwargs["cap_add"] = ["CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE"]
 
     # seccomp 安全策略
     security_opts = []
     if seccomp_profile:
-        security_opts.append(f"seccomp={seccomp_path}")
+        security_opts.append(f"seccomp={seccomp_profile}")
     security_opts.append("no-new-privileges:true")
     host_config_kwargs["security_opt"] = security_opts
 
@@ -153,6 +142,7 @@ def create_secure_sandbox(config: SandboxConfig | None = None) -> CustomOpenSand
         container = client.containers.run(
             image=config.image,
             name=config.name,
+            labels={"erp-agent.owner": config.owner_marker} if config.owner_marker else {},
             command="sleep infinity",
             detach=True,
             working_dir=config.work_dir,
@@ -166,43 +156,8 @@ def create_secure_sandbox(config: SandboxConfig | None = None) -> CustomOpenSand
             f"Secure sandbox created: {config.name} ({container.id[:12]})"
         )
 
-    except Exception as e:
-        # 安全创建失败时，回退到基础模式
-        sandbox_logger.warning(
-            f"Secure sandbox creation failed ({e}), falling back to basic mode"
-        )
-        try:
-            existing = client.containers.get(config.name)
-            existing.stop(timeout=3)
-            existing.remove(force=True)
-        except docker.errors.NotFound:
-            pass
-
-        container = client.containers.run(
-            image=config.image,
-            name=config.name,
-            command="sleep infinity",
-            detach=True,
-            working_dir=config.work_dir,
-            environment=environment,
-            user=config.run_as_user or None,
-            runtime=config.runtime or None,
-            network_mode=config.network_mode,
-            read_only=config.read_only,
-            # 基础回退也要保证 /workspace 对非 root 用户可写（否则图表无法生成）
-            tmpfs={
-                "/tmp": f"rw,noexec,nosuid,size={config.tmpfs_size},uid=1000,gid=1000",
-                "/workspace": "rw,noexec,nosuid,size=256m,uid=1000,gid=1000",
-                "/skills": "rw,nosuid,size=64m,uid=1000,gid=1000",
-                "/src/skills": "rw,nosuid,size=64m,uid=1000,gid=1000",
-                "/conversation_history": "rw,nosuid,size=64m,uid=1000,gid=1000",
-            },
-        )
-        sandbox_logger.info(
-            f"Basic sandbox created (fallback): {config.name} ({container.id[:12]})"
-        )
-
-    client.close()
+    finally:
+        client.close()
 
     # 创建 CustomOpenSandbox 实例连接到新容器
     sandbox = CustomOpenSandbox(container_name=config.name)
@@ -254,12 +209,7 @@ def _init_python_runtime(sandbox: CustomOpenSandbox):
     else:
         sandbox_logger.warning("Python not available in sandbox")
 
-    # 安装常用数据分析包
-    resp = sandbox.execute(
-        "pip install --no-cache-dir matplotlib pandas numpy -q 2>&1 | tail -5"
-    )
-    if resp.exit_code == 0:
-        sandbox_logger.info("Python packages installed: matplotlib, pandas, numpy")
+    # 依赖在 Dockerfile.sandbox 构建期安装。运行期不联网拉取软件包。
 
 
 def _init_go_runtime(sandbox: CustomOpenSandbox):
@@ -371,61 +321,5 @@ def create_and_setup_sandbox(
     # 初始化标准目录结构
     sandbox.execute("mkdir -p /workspace/procurement/data /workspace/procurement/charts /conversation_history /workspace /skills /data /analysis /output")
 
-    # === 关键：将项目文件同步到沙箱（实现真正的隔离测试）===
-    _sync_project_files(sandbox)
-
-    sandbox_logger.info(f"Sandbox created and initialized for user: {user_id}")
+    # 业务技能由 SkillsSyncMiddleware 统一分发。
     return sandbox
-
-
-# ============================================================
-# 项目文件同步到沙箱（Harness 隔离性核心）
-# ============================================================
-
-def _sync_project_files(sandbox: CustomOpenSandbox):
-    """
-    将项目关键文件同步到沙箱内，确保沙箱内可以独立测试和运行代码。
-
-    同步内容：
-    1. src/skills/       → /skills/       （技能文件）
-    2. .env              → /workspace/.env （环境变量）
-    3. requirements.txt  → /workspace/requirements.txt （依赖）
-    4. src/mcp_server/   → /workspace/mcp_server/ （MCP 工具，可测试调用）
-    5. src/agent/tools/  → /workspace/agent_tools/ （Agent 工具脚本）
-
-    这样沙箱内不仅有工作空间，还有完整的测试环境。
-    """
-    sync_map = [
-        # (本地路径, 沙箱目标路径, 描述)
-        (PROJECT_ROOT / "src" / "skills", "/skills", "Skills"),
-        (PROJECT_ROOT / ".env", "/workspace/.env", ".env"),
-        (PROJECT_ROOT / "requirements.txt", "/workspace/requirements.txt", "requirements.txt"),
-        (PROJECT_ROOT / "src" / "mcp_server", "/workspace/mcp_server", "MCP Server"),
-        (PROJECT_ROOT / "src" / "agent" / "tools", "/workspace/agent_tools", "Agent Tools"),
-        (PROJECT_ROOT / "src" / "agent" / "schema.py", "/workspace/schema.py", "Schema"),
-        (PROJECT_ROOT / "src" / "agent" / "config.py", "/workspace/config.py", "Config"),
-    ]
-
-    synced = 0
-    for local_path, remote_path, desc in sync_map:
-        try:
-            if local_path.is_dir():
-                # 目录：tar 打包上传
-                result = sandbox.upload_directory(str(local_path), remote_path)
-                if result.startswith("OK"):
-                    sandbox_logger.info(f"Synced {desc}: {local_path} -> {remote_path}")
-                    synced += 1
-                else:
-                    sandbox_logger.warning(f"Sync {desc} failed: {result}")
-            elif local_path.is_file():
-                # 单文件：直接写入
-                content = local_path.read_bytes()
-                sandbox.upload_files([(remote_path, content)])
-                sandbox_logger.info(f"Synced {desc}: {local_path} -> {remote_path}")
-                synced += 1
-            else:
-                sandbox_logger.debug(f"Skip sync {desc}: {local_path} not found")
-        except Exception as e:
-            sandbox_logger.warning(f"Sync {desc} error: {e}")
-
-    sandbox_logger.info(f"Project files synced: {synced}/{len(sync_map)} items")

@@ -11,6 +11,7 @@
 6. 增量同步（hash 比对，跳过未变更的文件）
 """
 import hashlib
+import re
 from typing import Any, Dict
 
 from langchain.agents.middleware import AgentMiddleware, Runtime
@@ -31,7 +32,7 @@ class UserSkillsRestoreMiddleware(AgentMiddleware):
     工作流程：
     1. store.search(namespace=("persisted-skills", tenant_id, user_id)) → 技能清单
     2. 逐个读取技能内容 → hash 比对 → 增量写入沙箱
-    3. 记录恢复结果（默认租户兼容旧 namespace）
+    3. 记录恢复结果
     """
 
     def __init__(
@@ -86,9 +87,6 @@ class UserSkillsRestoreMiddleware(AgentMiddleware):
             namespace = ("persisted-skills", tenant_id, user_id)
             try:
                 items = self._store.search(namespace)
-                # 兼容旧数据：默认租户回退读取旧 namespace
-                if not items and tenant_id == "default":
-                    items = self._store.search(("persisted-skills", user_id))
             except Exception as e:
                 middleware_logger.error(
                     f"Failed to search persisted skills: {e}"
@@ -119,12 +117,14 @@ class UserSkillsRestoreMiddleware(AgentMiddleware):
                         continue
 
                     skill_content = skill_value.get("content", "")
-                    skill_path = skill_value.get(
-                        "path", f"/skills/custom/{skill_key}"
-                    )
-
-                    if not skill_content:
+                    # 内容按所属用户隔离。仅允许受限的 Markdown 相对路径，不采用存储中的绝对路径。
+                    if not isinstance(skill_content, str) or not skill_content or len(skill_content) > 65536:
                         continue
+                    if not isinstance(skill_key, str) or not re.fullmatch(
+                        r"(?:[\w-]{1,64}/){0,3}[\w-]{1,64}\.md", skill_key
+                    ):
+                        continue
+                    skill_path = f"/skills/custom/{skill_key}"
 
                     current_skills.add(skill_key)
 
@@ -138,17 +138,7 @@ class UserSkillsRestoreMiddleware(AgentMiddleware):
                         skipped_count += 1
                         continue  # 未变更，跳过
 
-                    # === 3. 创建父目录 ===
-                    try:
-                        dir_path = "/".join(skill_path.rstrip("/").split("/")[:-1])
-                        if dir_path:
-                            self._sandbox_backend.execute(f"mkdir -p '{dir_path}'")
-                    except Exception as e:
-                        middleware_logger.error(
-                            f"Failed to create directory for {skill_path}: {e}"
-                        )
-                        continue
-
+                    # write_file 负责创建父目录，不将存储中的内容插入 shell 命令。
                     # === 4. 同名覆盖保护 ===
                     if self._sandbox_backend.file_exists(skill_path):
                         # 备份已有文件

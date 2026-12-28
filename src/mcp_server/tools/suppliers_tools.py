@@ -68,6 +68,9 @@ def register_supplier_tools(mcp: FastMCP):
         result = await erp_client.get(f"/api/suppliers/get/{id}")
         return json.dumps(result, ensure_ascii=False, indent=2)
 
+
+def register_suppliers_write_tools(mcp: FastMCP):
+    """预留的写适配器。未接入审批，不在采购服务注册。"""
     @mcp.tool()
     async def supplier_create(
         supplier_code: str,

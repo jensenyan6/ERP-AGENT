@@ -1,11 +1,11 @@
 """
 MCP 工具加载模块
-使用 langchain-mcp-adapters 连接 MCP Server（SSE模式），获取所有 ERP 工具
+使用 langchain-mcp-adapters 连接 MCP Server，加载经审核的 ERP 工具
 
 生产级实现：
 - 连接重试（指数退避）
 - 连接健康检查
-- 优雅降级（MCP不可用时返回空工具列表，Agent仍可对话）
+- 生产环境拒绝缺少 ERP 工具的 Agent，避免将降级状态写入缓存
 """
 import asyncio
 import time
@@ -16,6 +16,7 @@ from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
 from ..config import (
+    APP_ENV,
     MCP_SERVER_URL,
     MCP_SSE_URL,
     MCP_STREAMABLE_URL,
@@ -25,6 +26,28 @@ from ..config import (
 )
 from ..log_utils import mcp_logger
 from ..observability import trace_headers
+from ...orders import ORDER_WRITES
+
+
+class GatewayUnavailable(RuntimeError):
+    """业务网关离线或没有发布要求的接口。"""
+
+
+ERP_READ_TOOLS = frozenset({
+    "supplier_query", "supplier_page", "supplier_get",
+    "part_query", "part_search", "part_by_supplier", "part_page",
+    "inventory_warning", "inventory_page", "inventory_check", "inventory_get",
+    "order_page", "order_get", "order_search_details", "order_statistics",
+})
+PUBLISHED_TOOLS = ERP_READ_TOOLS | ORDER_WRITES
+
+
+def _published_tools(tools):
+    accepted = [tool for tool in tools if tool.name in PUBLISHED_TOOLS]
+    names = {tool.name for tool in accepted}
+    if len(accepted) != len(names) or (APP_ENV == "prod" and names != PUBLISHED_TOOLS):
+        raise GatewayUnavailable("ERP 工具清单不完整或存在重名")
+    return accepted
 
 
 def _trace_http_client(headers=None, timeout=None, auth=None, **kwargs):
@@ -35,7 +58,7 @@ def _trace_http_client(headers=None, timeout=None, auth=None, **kwargs):
         headers=merged,
         timeout=timeout,
         auth=auth,
-        follow_redirects=True,
+        follow_redirects=False,
         **kwargs,
     )
 
@@ -58,7 +81,7 @@ async def load_mcp_tools(force_refresh: bool = False) -> List[BaseTool]:
         force_refresh: 强制刷新缓存
 
     Returns:
-        MCP 工具列表，连接失败时返回空列表
+        审核清单内的工具列表。生产连接失败时抛出 GatewayUnavailable。
     """
     global _cached_tools, _cache_time
 
@@ -96,7 +119,7 @@ async def load_mcp_tools(force_refresh: bool = False) -> List[BaseTool]:
                 }
             client = MultiServerMCPClient({"erp": connection})
 
-            tools = await client.get_tools()
+            tools = _published_tools(await client.get_tools())
 
             if tools:
                 _cached_tools = tools
@@ -110,19 +133,18 @@ async def load_mcp_tools(force_refresh: bool = False) -> List[BaseTool]:
                 return []
 
         except Exception as e:
-            last_error = e
+            last_error = type(e).__name__
             delay = RETRY_BASE_DELAY * (RETRY_BACKOFF_FACTOR ** attempt)
             mcp_logger.warning(
-                f"MCP connection attempt {attempt + 1}/{MAX_RETRIES} failed: {e}. "
+                f"MCP connection attempt {attempt + 1}/{MAX_RETRIES} failed: {last_error}. "
                 f"Retrying in {delay:.1f}s..."
             )
             if attempt < MAX_RETRIES - 1:
                 await asyncio.sleep(delay)
 
-    mcp_logger.error(
-        f"All {MAX_RETRIES} MCP connection attempts failed. Last error: {last_error}. "
-        f"Agent will operate without ERP tools."
-    )
+    mcp_logger.error("MCP tool discovery failed after %d attempts (%s)", MAX_RETRIES, last_error)
+    if APP_ENV == "prod":
+        raise GatewayUnavailable("ERP 网关未就绪")
     return []
 
 

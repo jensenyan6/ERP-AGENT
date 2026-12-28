@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
+from ..identity import valid_id
 import uuid
 from contextvars import ContextVar
-from typing import Optional
 
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.requests import Request
 
 from .config import LLM_INPUT_PRICE_PER_1K, LLM_OUTPUT_PRICE_PER_1K
@@ -25,6 +27,19 @@ from .config import LLM_INPUT_PRICE_PER_1K, LLM_OUTPUT_PRICE_PER_1K
 _trace_id: ContextVar[str] = ContextVar("trace_id", default="")
 _tenant_id: ContextVar[str] = ContextVar("tenant_id", default="")
 _user_id: ContextVar[str] = ContextVar("user_id", default="")
+
+
+_approval = ContextVar("approved_actions", default=("", ()))
+
+
+@contextmanager
+def grant_actions(approval_id: str, digests: tuple[str, ...]):
+    """仅在当前恢复调用内下发已审批的参数摘要，身份头不从浏览器透传。"""
+    token = _approval.set((approval_id, digests))
+    try:
+        yield
+    finally:
+        _approval.reset(token)
 
 
 def new_trace_id() -> str:
@@ -64,6 +79,10 @@ def trace_headers() -> dict[str, str]:
         headers["X-Tenant-Id"] = current_tenant_id()
     if current_user_id():
         headers["X-User-Id"] = current_user_id()
+    approval_id, actions = _approval.get()
+    if actions:
+        headers["X-Approval-Id"] = approval_id
+        headers["X-Approved-Actions"] = ",".join(actions)
     return headers
 
 
@@ -129,26 +148,45 @@ def metrics_response():
 # FastAPI 中间件
 # ============================================================
 
-class TraceContextMiddleware(BaseHTTPMiddleware):
-    """为每个请求生成/透传 traceId，并记录请求耗时与状态码。"""
+class TraceContextMiddleware:
+    """计时覆盖整个响应流，复用任务时清除本次请求的身份与审批上下文。"""
 
-    async def dispatch(self, request: Request, call_next):
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        request = Request(scope)
         incoming = request.headers.get("X-Request-Id") or request.headers.get("X-Trace-Id")
-        trace_id = incoming or new_trace_id()
-        bind_trace(trace_id)
+        trace_id = incoming if valid_id(incoming) else new_trace_id()
         request.state.trace_id = trace_id
+        tokens = [
+            (_trace_id, _trace_id.set(trace_id)),
+            (_tenant_id, _tenant_id.set("")),
+            (_user_id, _user_id.set("")),
+            (_approval, _approval.set(("", ()))),
+        ]
+        status_code = 500
+
+        async def traced_send(message: Message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                MutableHeaders(scope=message)["X-Request-Id"] = trace_id
+            await send(message)
 
         ACTIVE_REQUESTS.inc()
         start = time.perf_counter()
-        status_code = 500
         try:
-            response = await call_next(request)
-            status_code = response.status_code
-            response.headers["X-Request-Id"] = trace_id
-            return response
+            await self.app(scope, receive, traced_send)
         finally:
-            elapsed = time.perf_counter() - start
+            for variable, token in tokens:
+                variable.reset(token)
             ACTIVE_REQUESTS.dec()
-            path = request.url.path
-            REQUESTS.labels(method=request.method, path=path, status=str(status_code)).inc()
-            REQUEST_LATENCY.labels(method=request.method, path=path).observe(elapsed)
+            path = getattr(scope.get("route"), "path", "unmatched")
+            method = request.method if request.method in {
+                "GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"
+            } else "OTHER"
+            REQUESTS.labels(method=method, path=path, status=str(status_code)).inc()
+            REQUEST_LATENCY.labels(method=method, path=path).observe(time.perf_counter() - start)

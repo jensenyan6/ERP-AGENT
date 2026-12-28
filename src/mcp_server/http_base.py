@@ -11,11 +11,6 @@ from .trace import trace_headers
 
 class ERPHttpClient:
     """ERP 后端 HTTP 客户端单例"""
-    """
-    HTTP 客户端采用单例模式，因为其维护昂贵的连接池资源，全局共享可复用 TCP 连接、
-    显著提升性能并统一超时/并发配置；而 LLM 实例不适合单例，因为不同任务需要独立的模型、温度、API Key 等参数配置，
-    且调用本身是无状态的，按需创建更灵活、更经济。
-    """
     _instance: Optional['ERPHttpClient'] = None
     _client: Optional[httpx.AsyncClient] = None
 
@@ -74,22 +69,16 @@ class ERPHttpClient:
 
     def _handle_response(self, response: httpx.Response) -> dict:
         """统一响应处理"""
+        status = response.status_code
+        if status == 204:
+            return {"code": 204, "message": "success", "data": None}
         try:
             data = response.json()
-            if response.status_code == 200:
-                return data
-            else:
-                return {
-                    "code": response.status_code,
-                    "message": f"HTTP Error: {response.status_code}",
-                    "data": data,
-                }
-        except json.JSONDecodeError:
-            return {
-                "code": response.status_code,
-                "message": f"Response not JSON: {response.text[:500]}",
-                "data": None,
-            }
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return {"code": status if status >= 400 else 502, "message": "ERP 返回无效响应", "data": None}
+        if not response.is_success:
+            return {"code": status, "message": f"ERP HTTP {status}", "data": None}
+        return data
 
     async def close(self):
         """关闭客户端"""

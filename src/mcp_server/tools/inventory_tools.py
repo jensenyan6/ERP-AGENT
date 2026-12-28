@@ -58,6 +58,22 @@ def register_inventory_tools(mcp: FastMCP):
         return json.dumps(result, ensure_ascii=False, indent=2)
 
     @mcp.tool()
+    async def inventory_get(id: int) -> str:
+        """获取单条库存记录详情。
+
+        Args:
+            id: 库存记录ID
+
+        Returns:
+            库存详情JSON
+        """
+        result = await erp_client.get(f"/api/inventory/get/{id}")
+        return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+def register_inventory_write_tools(mcp: FastMCP):
+    """预留的写适配器。未接入审批，不在采购服务注册。"""
+    @mcp.tool()
     async def inventory_inbound(
         part_id: int,
         quantity: int,
@@ -97,17 +113,4 @@ def register_inventory_tools(mcp: FastMCP):
             "quantity": quantity,
         }
         result = await erp_client.post("/api/inventory/outbound", params=params)
-        return json.dumps(result, ensure_ascii=False, indent=2)
-
-    @mcp.tool()
-    async def inventory_get(id: int) -> str:
-        """获取单条库存记录详情。
-
-        Args:
-            id: 库存记录ID
-
-        Returns:
-            库存详情JSON
-        """
-        result = await erp_client.get(f"/api/inventory/get/{id}")
         return json.dumps(result, ensure_ascii=False, indent=2)

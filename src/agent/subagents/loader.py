@@ -2,13 +2,13 @@
 子Agent配置加载器
 核心职责：
 1. 读取 configs/*.yaml 并校验必填字段
-2. 将 tools 字符串通过子串匹配映射为实际工具对象
+2. 将 tools 字符串按精确名称映射为实际工具对象
 3. 解析 interrupt_on 配置
 4. 将 context_protocol 注入到主Agent系统提示词
 """
 import yaml  # 导入 YAML 解析库，用于读取 .yaml 配置文件
 from pathlib import Path  # 导入路径库，用于处理文件路径
-from deepagents import SubAgent  # 导入子Agent类型（用于类型注解）
+from ...orders import ORDER_WRITES
 from langchain_core.tools import BaseTool  # 导入工具基类，用于类型注解
 from ..log_utils import agent_logger  # 导入日志工具
 
@@ -185,41 +185,19 @@ def load_subagent_configs() -> list[dict]:
 
 
 def resolve_subagent_tools(configs: list[dict], all_tools: list[BaseTool]) -> list:
-    """将 tools 字符串通过子串匹配映射为实际工具对象
-    
-    匹配规则：pattern in tool.name（子串包含匹配）
-    例如："supplier" 会匹配 "supplier_query", "supplier_page", "supplier_get"
-    
-    这种设计允许用户在配置文件中只写 "supplier"，就能自动匹配所有相关工具
-    
-    Args:
-        configs: 子Agent配置列表（来自 load_subagent_configs）
-        all_tools: 所有可用工具的完整列表
-    
-    Returns:
-        包含工具对象解析结果的子Agent规格列表（可直接用于创建 SubAgent）
-    """
-    subagents = []  # 存储解析后的子Agent规格
-    
-    # 遍历每个子Agent配置
+    """按明确列出的工具名分配权限，订单写入必须同时配置审批。"""
+    by_name = {tool.name: tool for tool in all_tools}
+    if len(by_name) != len(all_tools):
+        raise ValueError("工具名称重复，无法确定权限")
+    subagents = []
     for config in configs:
-        # 获取配置中的工具模式列表（字符串列表）
-        tool_patterns = config.get("tools", [])
-        
-        # 存储匹配到的实际工具对象
-        matched_tools = []
-        
-        # 遍历每个工具模式字符串
-        for pattern in tool_patterns:
-            # 遍历所有可用工具
-            for tool in all_tools:
-                # 检查模式字符串是否包含在工具名称中（子串匹配）
-                # 且该工具尚未被添加（避免重复）
-                if pattern in tool.name and tool not in matched_tools:
-                    matched_tools.append(tool)
-        
-        # 解析 interrupt_on 配置
+        requested = list(dict.fromkeys(config["tools"]))
+        matched_tools = [by_name[name] for name in requested if name in by_name]
         interrupt_on = _parse_interrupt_on(config)
+        for name in ORDER_WRITES.intersection(requested):
+            decisions = (interrupt_on or {}).get(name, {}).get("allowed_decisions", [])
+            if config["name"] != "procurement-order" or set(decisions) != {"approve", "reject"}:
+                raise ValueError(f"{name} 必须由订单子 Agent 发起批准或拒绝流程")
 
         # 校验 output_format 契约结构（非法则记录错误，仍继续创建但契约不注入）
         output_contract = ""

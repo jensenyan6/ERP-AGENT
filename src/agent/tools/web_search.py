@@ -44,6 +44,8 @@ def web_search(query: str) -> str:
     Returns:
         搜索结果摘要文本.
     """
+    if not SEARCH_ENABLE:
+        return "管理员未启用联网搜索"
     base, api_key, model = _search_config()
     if not base or not api_key:
         return (

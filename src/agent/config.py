@@ -50,7 +50,7 @@ LLM_ENABLE_SEARCH = _get_env_bool("LLM_ENABLE_SEARCH", False)
 SEARCH_BASE_URL = get_env("SEARCH_BASE_URL", "")
 SEARCH_API_KEY = get_env("SEARCH_API_KEY", "")
 SEARCH_MODEL = get_env("SEARCH_MODEL", "qwen-plus")
-SEARCH_ENABLE = _get_env_bool("SEARCH_ENABLE", True)
+SEARCH_ENABLE = _get_env_bool("SEARCH_ENABLE", False)
 LLM_OUTPUT_PRICE_PER_1K = float(get_env("LLM_OUTPUT_PRICE_PER_1K", "0"))
 
 
@@ -90,7 +90,7 @@ MONGODB_DB_NAME = get_env("MONGODB_DB_NAME", "erp_agent")
 
 # ============ MCP Server 配置 ============
 MCP_SERVER_URL = get_env("MCP_SERVER_URL", "http://localhost:9000")
-MCP_TRANSPORT = get_env("MCP_TRANSPORT", "sse")          # sse | streamable-http
+MCP_TRANSPORT = get_env("MCP_TRANSPORT", "streamable-http")
 MCP_STREAMABLE_PATH = get_env("MCP_STREAMABLE_PATH", "/mcp")
 MCP_SSE_URL = f"{MCP_SERVER_URL}/sse"
 MCP_STREAMABLE_URL = f"{MCP_SERVER_URL}{MCP_STREAMABLE_PATH}"
@@ -98,13 +98,13 @@ MCP_AUTH_TOKEN = get_env("MCP_AUTH_TOKEN", "")
 MCP_TIMEOUT = get_env_int("MCP_TIMEOUT", 30)
 
 # ============ 沙箱配置 ============
-SANDBOX_IMAGE = get_env("SANDBOX_IMAGE", "python:3.11-slim")#Docker 镜像名称，具体是 Python 3.11 的 slim（精简）版本
+SANDBOX_IMAGE = get_env("SANDBOX_IMAGE", "erp-sandbox-runtime:latest")#Docker 镜像名称，具体是 Python 3.11 的 slim（精简）版本
 SANDBOX_WORK_DIR = "/workspace"
 SANDBOX_SKILLS_DIR = "/skills"
 SANDBOX_MEMORIES_DIR = "/memories"
 # existing: 复用外部已创建的容器（开发/单机）；managed: 每用户独立容器（生产推荐）
-SANDBOX_MODE = get_env("SANDBOX_MODE", "existing")
-SANDBOX_SHARED = _get_env_bool("SANDBOX_SHARED", True)
+SANDBOX_MODE = get_env("SANDBOX_MODE", "managed")
+SANDBOX_SHARED = _get_env_bool("SANDBOX_SHARED", False)
 SANDBOX_READ_ONLY = _get_env_bool("SANDBOX_READ_ONLY", True)
 SANDBOX_IDLE_TIMEOUT_MIN = get_env_int("SANDBOX_IDLE_TIMEOUT_MIN", 30)
 SANDBOX_WARM_POOL_SIZE = get_env_int("SANDBOX_WARM_POOL_SIZE", 2)

@@ -44,3 +44,29 @@ def test_preferences_incremental_merge():
     assert prefs.recent_suppliers == ["博世", "电装"]
     assert prefs.preferred_output == "table"
     assert prefs.preferred_chart_type == UserPreferences().preferred_chart_type
+
+
+def test_async_preferences_worker_drains_and_resets(monkeypatch):
+    import asyncio
+    from langchain_core.messages import HumanMessage
+    from src.agent.memory import preference_worker as worker
+    from src.agent.middlewares import memory_update
+
+    store = FakeStore()
+    runtime = SimpleNamespace(config={"configurable": {"tenant_id": "tenant2", "user_id": "buyer"}})
+    monkeypatch.setattr(worker, "REDIS_URL", "")
+    monkeypatch.setattr(memory_update, "ASYNC_PREFERENCE", True)
+    middleware = memory_update.MemoryUpdateMiddleware(store)
+
+    async def run():
+        assert await worker.ensure_worker(store)
+        try:
+            await middleware.aafter_agent({"messages": [HumanMessage("以后都用折线图")]}, runtime)
+            assert worker._queue.qsize() == 1
+        finally:
+            await worker.stop_worker()
+        assert not await worker.enqueue("tenant2", "buyer", {"preferred_chart_type": "bar"})
+
+    asyncio.run(run())
+    assert load_user_preferences(store, "buyer", "tenant2").preferred_chart_type == "line"
+    assert load_user_preferences(store, "buyer", "tenant1") == UserPreferences()

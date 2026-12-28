@@ -27,6 +27,7 @@ HIGH_RISK_WRITE_TOOLS: set[str] = {
     "inventory_inbound",
     "inventory_outbound",
     "assign_skill",
+    "install_skill",
 }
 
 

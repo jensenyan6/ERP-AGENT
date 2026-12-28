@@ -81,6 +81,9 @@ def register_parts_tools(mcp: FastMCP):
         result = await erp_client.get("/api/parts/page", params=params)
         return json.dumps(result, ensure_ascii=False, indent=2)
 
+
+def register_parts_write_tools(mcp: FastMCP):
+    """预留的写适配器。未接入审批，不在采购服务注册。"""
     @mcp.tool()
     async def part_create(
         part_code: str,

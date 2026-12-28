@@ -11,6 +11,8 @@ __pycache__/
 *.egg-info/
 .eggs/
 .venv/
+.venv-cache/
+.local/
 venv/
 env/
 ENV/

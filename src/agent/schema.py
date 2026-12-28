@@ -3,6 +3,7 @@
 ProcurementContext、UserPreferences、ChatRequest 等 Pydantic 模型
 定义整个项目中流转的数据结构。这是类型安全的保障——所有请求、响应、上下文都通过这些模型约束。
 """
+from ..identity import IDENTIFIER
 from typing import Optional, List, Literal
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from datetime import datetime
@@ -16,7 +17,7 @@ class UserPreferences(BaseModel):
     - 加载：`load_user_preferences(store, user_id)`
     - 增量合并：`merge_user_preferences(store, user_id, updates)`
     - 注入提示词：`preferences_to_prompt(prefs)`
-    每个用户独立存储于 namespace = ("user-preferences", user_id)，key = "preferences"。
+    每个用户独立存储于 namespace = ("user-preferences", tenant_id, user_id)，key = "preferences"。
     """
     #Field 是 Pydantic 库中的一个函数，用于为数据模型的字段添加元数据（额外的描述信息）和验证规则。 例如default  description 还有min_length max_length等等
     preferred_output: str = Field(default="markdown", description="首选输出格式: markdown/table/json")
@@ -46,8 +47,8 @@ class ProcurementContext(BaseModel):
 
 class ChatRequest(BaseModel):
     """聊天请求模型"""
-    message: str = Field(..., description="用户消息内容")
-    thread_id: str = Field(default=None, description="会话线程ID，为空则创建新会话")
+    message: str = Field(..., min_length=1, max_length=16384, pattern=r"\S", description="用户消息内容")
+    thread_id: str | None = Field(default=None, pattern=IDENTIFIER, description="会话线程ID，为空则创建新会话")
     user_id: str = Field(default="default_user", description="用户ID")
     username: str = Field(default="用户", description="用户名")
 
@@ -57,6 +58,7 @@ class ResumeRequest(BaseModel):
 
     兼容两种字段名：后端内部使用 `resume`，前端历史上发送 `resume_data`。
     """
+    interrupt_id: str | None = Field(default=None, max_length=128)
     resume: Optional[dict] = Field(default=None, description="恢复数据，格式取决于中断类型")
     resume_data: Optional[dict] = Field(default=None, description="恢复数据（前端字段名，兼容）")
     user_id: Optional[str] = Field(default=None, description="用户ID（未传则从会话记录恢复）")
@@ -64,6 +66,8 @@ class ResumeRequest(BaseModel):
 
     @model_validator(mode="after")
     def _normalize_resume(self) -> "ResumeRequest":
+        if self.resume is not None and self.resume_data is not None and self.resume != self.resume_data:
+            raise ValueError("恢复参数冲突")
         if self.resume is None and self.resume_data is not None:
             self.resume = self.resume_data
         if self.resume is None:
@@ -171,8 +175,9 @@ def load_user_preferences(
         return UserPreferences()
     try:
         item = store.get(_preferences_namespace(tenant_id, user_id), "preferences")
-        # 兼容旧数据：默认租户回退读取旧 namespace
-        if item is None and (tenant_id or "default") == "default":
+        # 只有本地开发可兼容无租户的旧数据，生产迁移需先确认归属。
+        from .config import APP_ENV
+        if item is None and APP_ENV == "dev" and (tenant_id or "default") == "default":
             item = store.get(_legacy_preferences_namespace(user_id), "preferences")
         if item is None:
             return UserPreferences()

@@ -3,10 +3,42 @@
 order_create / order_update / order_page / order_get / order_search_details / order_statistics
 """
 import json
-from typing import Optional
 from fastmcp import FastMCP
 from ..http_base import erp_client
-from ..idempotency import arun_idempotent
+from .. import trace
+from ..idempotency import arun_idempotent, problem
+from ...orders import action_digest, normalize_action
+
+
+async def _write(name: str, args: dict) -> str:
+    try:
+        payload = normalize_action(name, args)
+    except ValueError as exc:
+        return problem(422, str(exc))
+    if not trace.approved(action_digest(name, payload)):
+        return problem(403, "本次操作与已审批内容不匹配，请重新发起审批")
+
+    async def invoke():
+        if name == "order_create":
+            return await erp_client.post("/api/orders/create", json_data=payload)
+        order_id = payload["id"]
+        if name == "order_update":
+            body = {key: value for key, value in payload.items() if key != "id"}
+            return await erp_client.put(f"/api/orders/update/{order_id}", json_data=body)
+        current = await erp_client.get(f"/api/orders/get/{order_id}")
+        item = current.get("data") if isinstance(current, dict) else None
+        old = item.get("status") if isinstance(item, dict) else None
+        if type(old) is not int or str(current.get("code")) not in {"0", "200"} or current.get("success") is False:
+            return {"code": 412, "message": "无法确认当前状态，未发起变更"}
+        if old + 1 != payload["status"]:
+            return {"code": 409, "message": "仅允许按顺序推进订单状态，请刷新后核对"}
+        return await erp_client.patch(
+            f"/api/orders/update-status/{order_id}", params={"status": payload["status"]}
+        )
+
+    result = await arun_idempotent(name, payload, invoke)
+    return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+
 
 
 def register_order_tools(mcp: FastMCP):
@@ -21,8 +53,8 @@ def register_order_tools(mcp: FastMCP):
                 {
                     "orderNumber": "PO20260101001",  // 必填，订单编号
                     "supplierId": 1,                 // 必填，供应商ID
-                    "totalAmount": 1000.0,           // 总金额
-                    "status": 0,                     // 状态：0=待审核,1=已审核,2=已发货,3=已收货,4=已完成
+                    "totalAmount": 2550.0,           // 总金额，须与明细一致，允许省略
+                    "status": 0,                     // 创建时只能是待审核
                     "expectedDeliveryDate": "2026-11-18", // 期望到货日期
                     "warehouseLocation": "A区-1号库",     // 收货仓库
                     "remark": "备注",
@@ -39,12 +71,7 @@ def register_order_tools(mcp: FastMCP):
         Returns:
             创建结果JSON，包含订单ID和完整订单信息
         """
-        try:
-            data = json.loads(order_data) if isinstance(order_data, str) else order_data
-        except json.JSONDecodeError as e:
-            return json.dumps({"code": 400, "message": f"JSON解析失败: {e}", "data": None}, ensure_ascii=False)
-        result = await erp_client.post("/api/orders/create", json_data=data)
-        return json.dumps(result, ensure_ascii=False, indent=2)
+        return await _write("order_create", {"order_data": order_data})
 
     @mcp.tool()
     async def order_update(id: int, order_data: str) -> str:
@@ -52,17 +79,12 @@ def register_order_tools(mcp: FastMCP):
 
         Args:
             id: 订单ID
-            order_data: 更新的订单数据JSON字符串，格式同 order_create
+            order_data: 只传修改字段的 JSON 字符串，不能传 status。修改明细须传完整明细。
 
         Returns:
             更新结果JSON
         """
-        try:
-            data = json.loads(order_data) if isinstance(order_data, str) else order_data
-        except json.JSONDecodeError as e:
-            return json.dumps({"code": 400, "message": f"JSON解析失败: {e}", "data": None}, ensure_ascii=False)
-        result = await erp_client.put(f"/api/orders/update/{id}", json_data=data)
-        return json.dumps(result, ensure_ascii=False, indent=2)
+        return await _write("order_update", {"id": id, "order_data": order_data})
 
     @mcp.tool()
     async def order_page(
@@ -171,12 +193,9 @@ def register_order_tools(mcp: FastMCP):
 
         Args:
             id: 订单ID
-            status: 新状态：0=待审核,1=已审核,2=已发货,3=已收货,4=已完成
+            status: 只能推进到下一状态：1=已审核,2=已发货,3=已收货,4=已完成
 
         Returns:
             操作结果JSON
         """
-        result = await erp_client.patch(
-            f"/api/orders/update-status/{id}", params={"status": status}
-        )
-        return json.dumps(result, ensure_ascii=False, indent=2)
+        return await _write("order_update_status", {"id": id, "status": status})

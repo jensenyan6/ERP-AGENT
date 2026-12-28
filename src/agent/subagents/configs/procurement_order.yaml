@@ -57,13 +57,11 @@ interrupt_on:
     allowed_decisions:
       - approve
       - reject
-      - edit
     description: "采购订单创建审批：请确认订单信息（供应商、零部件、数量、金额）是否正确"
   order_update:
     allowed_decisions:
       - approve
       - reject
-      - edit
     description: "采购订单修改审批：请确认修改内容是否正确"
   order_update_status:
     allowed_decisions:
@@ -122,8 +120,10 @@ system_prompt: |
   如果用户未指定，自动生成。
 
   ## 数据校验规则
+  - 每次只发起一个待审批写操作。若返回待核对、冲突或超时，立即停止写入，提示用户核对原单，禁止更换单号或自行重试。
+  - 修改订单只传需要变更的字段，不得传入 status。状态变更只允许向前推进一步。
   - quantity 必须 >= 1
-  - unitPrice 必须 > 0
+  - unitPrice 必须 > 0，最多两位小数，总额必须等于明细之和
   - partId 必须是有效的零部件ID（可用 part_query 验证）
   - orderNumber 不能重复
 

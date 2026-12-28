@@ -6,6 +6,7 @@
     namespace = ("user-preferences", user_id)
     key       = "preferences"
 """
+import asyncio
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware, Runtime
@@ -63,7 +64,7 @@ class MemoryUpdateMiddleware(AgentMiddleware):
     def name(self) -> str:
         return "MemoryUpdateMiddleware"
 
-    def after_agent(self, state: Any, runtime: Runtime) -> dict[str, Any] | None:
+    def _extract(self, state: Any, runtime: Runtime) -> tuple[str, str, dict] | None:
         """Agent 执行后提取并按 user_id 增量持久化用户偏好。"""
         if self._store is None:
             return None
@@ -111,17 +112,23 @@ class MemoryUpdateMiddleware(AgentMiddleware):
         if not updates:
             return None
 
-        try:
-            merged = merge_user_preferences(self._store, user_id, updates, tenant_id)
-            middleware_logger.info(
-                f"User preferences updated for tenant={tenant_id} user={user_id}: "
-                f"{ {k: v for k, v in updates.items() if k != 'recent_queries'} } "
-                f"(total keys={len(merged.model_dump())})"
-            )
-        except Exception as e:
-            middleware_logger.warning(f"Failed to persist preferences: {e}")
+        return tenant_id, user_id, updates
 
-        return None
+    def _persist(self, tenant_id: str, user_id: str, updates: dict):
+        try:
+            merge_user_preferences(self._store, user_id, updates, tenant_id)
+        except Exception as exc:
+            middleware_logger.warning("Preference merge failed: %s", type(exc).__name__)
+
+    def after_agent(self, state: Any, runtime: Runtime) -> None:
+        item = self._extract(state, runtime)
+        if item:
+            self._persist(*item)
+
+    async def aafter_agent(self, state: Any, runtime: Runtime) -> None:
+        item = self._extract(state, runtime)
+        if item and not (ASYNC_PREFERENCE and await enqueue(*item)):
+            await asyncio.to_thread(self._persist, *item)
 
     # ============================================================
     # 内部：偏好抽取

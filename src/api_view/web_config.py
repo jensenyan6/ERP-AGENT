@@ -17,7 +17,7 @@ def get_mongo_client() -> AsyncIOMotorClient:
     """获取 MongoDB 异步客户端"""
     global _client
     if _client is None:
-        _client = AsyncIOMotorClient(MONGODB_URI)
+        _client = AsyncIOMotorClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
     return _client
 
 

@@ -4,7 +4,8 @@ Docker 沙箱后端
 容器名: erp-sandbox（由 SandboxManager 管理）.
 """
 import docker
-import base64
+import shlex
+from ...downloads import MAX_BYTES
 import io
 import tarfile
 import json
@@ -172,29 +173,23 @@ class CustomOpenSandbox(BaseSandbox):
         return resp.output
 
     def read_file_bytes(self, path: str) -> bytes:
-        """读取沙箱内文件内容（二进制，base64 传输）"""
-        resp = self.execute(f"base64 '{path}'")
-        if resp.exit_code != 0:
-            raise FileNotFoundError(f"Cannot read file: {path} — {resp.output}")
-        return base64.b64decode(resp.output.strip())
+        """二进制传输独立于命令日志的截断上限，限制单文件导出大小。"""
+        result = self._container.exec_run(["head", "-c", str(MAX_BYTES + 1), "--", path])
+        if result.exit_code != 0:
+            raise FileNotFoundError(path)
+        if len(result.output) > MAX_BYTES:
+            raise ValueError("导出文件超过 16 MiB")
+        return result.output
 
     def write_file(self, path: str, content: str | bytes) -> str:
         """写入内容到沙箱内文件（自动创建父目录）"""
-        # 确保父目录存在
-        dir_path = "/".join(path.rstrip("/").split("/")[:-1]) or "/"
-        self.execute(f"mkdir -p '{dir_path}'")
-
-        if isinstance(content, str):
-            # 文本写入：base64 编码避免 shell 转义问题
-            encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
-            resp = self.execute(f"echo '{encoded}' | base64 -d > '{path}'")
-        else:
-            # 二进制写入
-            encoded = base64.b64encode(content).decode("ascii")
-            resp = self.execute(f"echo '{encoded}' | base64 -d > '{path}'")
-
-        if resp.exit_code != 0:
-            raise IOError(f"Cannot write file: {path} — {resp.output}")
+        parent = path.rpartition("/")[0] or "/"
+        if self.execute(f"mkdir -p -- {shlex.quote(parent)}").exit_code != 0:
+            raise IOError("无法创建沙箱文件夹")
+        body = content.encode("utf-8") if isinstance(content, str) else content
+        response = self.upload_files([(path, body)])[0]
+        if response.error:
+            raise IOError(f"Cannot write file: {path}")
         return f"OK: {path}"
 
     def list_dir(self, path: str = ".") -> list[str]:
@@ -344,18 +339,13 @@ class CustomOpenSandbox(BaseSandbox):
     # ============================================================
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        """从容器中下载文件（base64 传输）"""
+        """按路径逐项读取沙箱文件。"""
         results = []
         for path in paths:
             try:
-                resp = self.execute(f"base64 '{path}'")
-                if resp.exit_code == 0 and resp.output.strip():
-                    content = base64.b64decode(resp.output.strip())
-                    results.append(FileDownloadResponse(path=path, content=content, error=None))
-                else:
-                    results.append(FileDownloadResponse(path=path, content=None, error="file_not_found"))
-            except Exception as e:
-                results.append(FileDownloadResponse(path=path, content=None, error=str(e)))
+                results.append(FileDownloadResponse(path=path, content=self.read_file_bytes(path)))
+            except Exception:
+                results.append(FileDownloadResponse(path=path, error="file_not_found"))
         return results
 
     def download_file_to_host(self, remote_path: str, local_path: str) -> str:

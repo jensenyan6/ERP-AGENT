@@ -16,9 +16,8 @@ def load_env():
     if not env_file.is_absolute():
         env_file = project_root / env_file
     if env_file.exists():
-        load_dotenv(env_file, override=True)
-    else:
-        print(f"[WARN] env file not found at {env_file}")
+        # 容器、CI 和运行进程注入的变量具有最高优先级。
+        load_dotenv(env_file, override=False)
 
 
 def get_env(key: str, default: str = None) -> str:

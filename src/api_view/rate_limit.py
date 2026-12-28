@@ -123,7 +123,8 @@ def _allow(key: str) -> tuple[bool, float]:
 
 
 async def rate_limit_dependency(identity: Identity = Depends(get_identity)) -> Identity:
-    allowed, retry_after = _allow(identity.key)
+    import asyncio
+    allowed, retry_after = await asyncio.to_thread(_allow, identity.key)
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,

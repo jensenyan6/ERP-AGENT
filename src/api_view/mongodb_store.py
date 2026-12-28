@@ -10,6 +10,7 @@ MongoDB 持久化 Store（替代 InMemoryStore）
 - 数据格式：每个 namespace + key 组合为一条 MongoDB 文档
 - 支持 TTL（可选）
 """
+import asyncio
 import json
 from typing import Any, Optional, Sequence
 from datetime import datetime
@@ -48,13 +49,7 @@ class MongoDBStore(BaseStore):
 
         # 索引说明：
         # - _id 已是唯一键（namespace::key），不需要再建唯一复合索引；
-        # - namespace 是数组，若对 (namespace, key) 建 unique 复合索引，MongoDB 会把
-        #   不同用户的数组元素（如 "user-preferences"）判为重复，导致第二个用户写入失败。
-        # 因此这里删除历史遗留的 unique 索引，改为普通索引。
-        try:
-            self._collection.drop_index("namespace_1_key_1")
-        except Exception:
-            pass  # 索引不存在时忽略
+        # 历史 unique 多键索引须由运维迁移，不在每个应用实例启动时删索引。
         self._collection.create_index([("namespace", 1), ("key", 1)])
         self._collection.create_index("namespace.0")
         self._collection.create_index("updated_at")
@@ -122,14 +117,13 @@ class MongoDBStore(BaseStore):
         """搜索存储项（按 namespace 前缀匹配）。
 
         注意：MongoDB 的 namespace 字段是数组，直接对数组做 `^ns1.ns2` 正则无法命中
-        多级前缀。这里先用首级元素做粗筛，再在 Python 中做精确的元组前缀匹配。
+        多级前缀。按数组下标在数据库内限定全部命名空间层级。
 
         `query` 兼容 LangGraph BaseStore 的语义（本实现做简单的值子串匹配）。
         """
         mongo_query: dict = {}
-        if namespace_prefix:
-            # 数组第一个元素固定，便于走索引/减少扫描
-            mongo_query["namespace.0"] = namespace_prefix[0]
+        for index, component in enumerate(namespace_prefix):
+            mongo_query[f"namespace.{index}"] = component
 
         if filter:
             # 简单值过滤
@@ -150,6 +144,8 @@ class MongoDBStore(BaseStore):
                 if needle not in haystack:
                     continue
             matched.append(self._doc_to_item(doc))
+            if len(matched) >= offset + limit:
+                break
 
         return matched[offset: offset + limit]
 
@@ -186,10 +182,10 @@ class MongoDBStore(BaseStore):
     # ============================================================
 
     async def aget(self, namespace: tuple[str, ...], key: str) -> Optional[Item]:
-        return self.get(namespace, key)
+        return await asyncio.to_thread(self.get, namespace, key)
 
     async def aput(self, namespace: tuple[str, ...], key: str, value: Any) -> Item:
-        return self.put(namespace, key, value)
+        return await asyncio.to_thread(self.put, namespace, key, value)
 
     async def asearch(
         self,
@@ -201,7 +197,8 @@ class MongoDBStore(BaseStore):
         offset: int = 0,
         refresh_ttl: Optional[bool] = None,
     ) -> list[Item]:
-        return self.search(
+        return await asyncio.to_thread(
+            self.search,
             namespace_prefix,
             query=query,
             filter=filter,
@@ -219,7 +216,7 @@ class MongoDBStore(BaseStore):
         prefix: Optional[tuple[str, ...]] = None,
         max_depth: Optional[int] = None,
     ) -> list[tuple[str, ...]]:
-        return self.list_namespaces(prefix=prefix, max_depth=max_depth)
+        return await asyncio.to_thread(self.list_namespaces, prefix=prefix, max_depth=max_depth)
 
     # ============================================================
     # 批量接口
@@ -243,7 +240,7 @@ class MongoDBStore(BaseStore):
         return results
 
     async def abatch(self, ops: Sequence[Op]) -> list[Any]:
-        return self.batch(ops)
+        return await asyncio.to_thread(self.batch, ops)
 
     # ============================================================
     # 内部工具
