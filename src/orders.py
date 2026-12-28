@@ -70,13 +70,13 @@ class OrderCreate(OrderUpdate):
     status: int = Field(default=0, strict=True, ge=0, le=0)
 
 
-class StatusChange(OrderModel):
-    id: PositiveId
-    status: int = Field(strict=True, ge=1, le=4)
-
-
 class Target(OrderModel):
     id: PositiveId
+    expected_version: int | None = Field(default=None, strict=True, ge=0, le=9007199254740991)
+
+
+class StatusChange(Target):
+    status: int = Field(strict=True, ge=1, le=4)
 
 
 def normalize_action(name: str, arguments: dict) -> dict:
@@ -85,7 +85,7 @@ def normalize_action(name: str, arguments: dict) -> dict:
         raise ValueError("该操作不支持订单审批")
     try:
         if name == "order_update_status":
-            return StatusChange.model_validate(arguments).model_dump()
+            return StatusChange.model_validate(arguments).model_dump(exclude_none=True)
         args = arguments.copy()
         raw = args.pop("order_data", None)
         if not isinstance(raw, str) or len(raw) > 131072:
@@ -99,7 +99,7 @@ def normalize_action(name: str, arguments: dict) -> dict:
             if args:
                 raise ValueError("创建订单时包含额外参数")
             return OrderCreate.model_validate(data).payload()
-        return {**Target.model_validate(args).model_dump(), **OrderUpdate.model_validate(data).payload()}
+        return {**Target.model_validate(args).model_dump(exclude_none=True), **OrderUpdate.model_validate(data).payload()}
     except (json.JSONDecodeError, RecursionError):
         raise ValueError("订单 JSON 格式错误") from None
     except ValidationError as exc:

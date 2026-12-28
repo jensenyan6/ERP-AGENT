@@ -22,9 +22,9 @@ from fastapi.responses import FileResponse
 from .api.chat import router as chat_router
 from .api.history import router as history_router
 from .agent_loader import agent_loader
-from .security import Identity, get_identity, log_security_boot_info, require_roles, validate_security_config
+from .security import Identity, get_identity, log_security_boot_info, require_roles, validate_security_config, validate_sandbox_transport
 from .web_config import close_mongo_client
-from ..agent.config import ALLOWED_ORIGINS, APP_ENV, METRICS_ENABLED
+from ..agent.config import ALLOWED_ORIGINS, APP_ENV, AUTH_MODE, METRICS_ENABLED
 from ..downloads import file_path
 from ..agent.log_utils import web_logger
 from ..agent.observability import TraceContextMiddleware, metrics_response
@@ -34,6 +34,7 @@ from ..agent.observability import TraceContextMiddleware, metrics_response
 async def lifespan(app: FastAPI):
     """应用生命周期管理"""
     validate_security_config()
+    validate_sandbox_transport()
     log_security_boot_info()
     web_logger.info("Starting ERP Agent Web Server...")
     try:
@@ -69,6 +70,8 @@ app.add_middleware(
 # 注册路由
 app.include_router(chat_router)
 app.include_router(history_router)
+from .reviews import router as review_router
+app.include_router(review_router)
 
 @app.get("/api/download/{filename}")
 async def download_file(filename: str, identity: Identity = Depends(get_identity)):
@@ -89,12 +92,12 @@ async def download_file(filename: str, identity: Identity = Depends(get_identity
 @app.get("/api/auth/me")
 async def me(identity: Identity = Depends(get_identity)):
     return {"tenant_id": identity.tenant_id, "user_id": identity.user_id,
-            "username": identity.username, "roles": identity.roles}
+            "username": identity.username, "roles": identity.roles, "department_id": identity.department_id}
 
 
 @app.get("/api/auth/config")
 async def auth_config():
-    return {"development": APP_ENV == "dev", "demo": getattr(app.state, "demo", False)}
+    return {"development": APP_ENV == "dev" and AUTH_MODE != "oidc", "demo": getattr(app.state, "demo", False)}
 
 
 @app.get("/")
@@ -119,7 +122,7 @@ async def ready():
     except Exception:
         raise HTTPException(status_code=503, detail="持久化服务未就绪") from None
 
-if APP_ENV == "dev":
+if APP_ENV == "dev" and AUTH_MODE != "oidc":
     @app.post("/api/auth/dev-token")
     async def dev_token(
         tenant_id: str = "default",

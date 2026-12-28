@@ -22,6 +22,7 @@ from ..agent_loader import agent_loader
 from ..security import Identity, get_identity
 from ..approvals import pending_from_state, validate_resume
 from ..conversations import conversation_lease
+from ..reviews import attach_review, checked_review
 from ..web_config import get_db
 from ..agent_loader import owner_filter
 from ..rate_limit import rate_limit_dependency
@@ -369,6 +370,7 @@ async def _stream(message, thread_id, identity, agent, config, resume) -> AsyncG
             {"$set": {"pending": pending is not None}},
         )
         if pending:
+            await attach_review(pending, identity, thread_id)
             yield sse_event("interrupt", pending.card)
         yield sse_event("done", {
             "thread_id": thread_id, "interrupted": pending is not None,
@@ -429,6 +431,7 @@ async def chat_stream(request: ChatRequest, run=Depends(_new_run)):
 async def chat_resume(thread_id: str, request: ResumeRequest, identity: Identity = Depends(_resume_run)):
     entry, config, pending = await _prepare(thread_id, identity)
     digests, audit = validate_resume(pending, request, identity)
+    audit.update(await checked_review(pending, identity, thread_id, digests))
     try:
         await agent_loader.save_approval_audit(
             thread_id, identity.tenant_id, identity.user_id, current_trace_id(), audit
@@ -437,6 +440,11 @@ async def chat_resume(thread_id: str, request: ResumeRequest, identity: Identity
         raise HTTPException(409, "该审批已记录，请先核对审批回执") from None
     except PyMongoError:
         raise HTTPException(503, "无法写入审计记录，未执行该操作") from None
+    if audit["kind"] == "hitl_approval":
+        await get_db().order_reviews.update_one(
+            {"_id": pending.id, "owner": identity.user_id, "tenant_id": identity.tenant_id},
+            {"$set": {"state": "released" if digests else "cancelled", "next_role": None}},
+        )
     return _response(thread_id, stream_chat_response(
         "", thread_id, identity, entry, config, current_trace_id(),
         resume={pending.graph_id: request.resume}, grants=(pending.id, digests),
@@ -447,6 +455,7 @@ async def chat_resume(thread_id: str, request: ResumeRequest, identity: Identity
 async def chat_state(thread_id: str, identity: Identity = Depends(get_identity)):
     await agent_loader.require_conversation(thread_id, identity.tenant_id, identity.user_id)
     _, _, pending = await _prepare(thread_id, identity)
+    await attach_review(pending, identity, thread_id)
     return {"thread_id": thread_id, "interrupted": bool(pending), "interrupt": pending.card if pending else None}
 
 

@@ -74,6 +74,41 @@ class ERPHttpClient:
         response = await self.client.patch(path, params=params, headers=trace_headers())
         return self._handle_response(response)
 
+    async def commit_order(self, operation: str, payload: dict) -> dict:
+        """生产 ERP 事务接口。预检与提交通过一次性校验令牌关联。"""
+        headers = trace_headers()
+        key = headers.get("Idempotency-Key")
+        if not key or (operation != "order_create" and payload.get("expected_version") is None):
+            return {"code": 412, "message": "缺少幂等键或原订单版本"}
+        body = {"operation": operation, "order": payload}
+        # 预检无副作用，不占用最终写入使用的幂等键。
+        precheck = {k: v for k, v in headers.items() if k != "Idempotency-Key"}
+        try:
+            response = await self.client.post("/api/orders/prepare", json=body, headers=precheck)
+            result = self._handle_response(response)
+        except httpx.HTTPError:
+            return {"code": 412, "message": "ERP 预检不可用，未提交"}
+        info = result.get("data") if isinstance(result, dict) else None
+        if (not isinstance(info, dict) or str(result.get("code")) not in {"0", "200"}
+                or result.get("success") is False or info.get("inventoryValid") is not True
+                or not isinstance(info.get("validationToken"), str) or not info["validationToken"].strip()):
+            return {"code": 412, "message": "库存、供应商或版本预检未通过，未提交"}
+        if operation != "order_create":
+            if type(info.get("version")) is not int or info["version"] != payload["expected_version"]:
+                return {"code": 412, "message": "订单版本变化，请重新查询并审批"}
+            headers["If-Match"] = f'"{info["version"]}"'
+            if operation == "order_update_status":
+                current = info.get("status")
+                if type(current) is not int or current + 1 != payload["status"]:
+                    return {"code": 412, "message": "状态已变化或不允许跨级推进"}
+        response = await self.client.post(
+            "/api/orders/commit", headers=headers, json={**body, "validationToken": info["validationToken"]}
+        )
+        result = self._handle_response(response)
+        if response.is_success and response.headers.get("Idempotency-Key") != key:
+            return {"code": 502, "message": "ERP 幂等回执缺失或不匹配"}
+        return result
+
     async def delete(self, path: str) -> dict:
         """DELETE 请求"""
         response = await self.client.delete(path, headers=trace_headers())

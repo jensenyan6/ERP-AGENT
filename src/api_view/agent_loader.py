@@ -101,6 +101,9 @@ class AgentLoader:
             await db.approval_audit.create_index(
                 [("tenant_id", 1), ("user_id", 1), ("thread_id", 1), ("created_at", -1)]
             )
+            await db.order_reviews.create_index([
+                ("tenant_id", 1), ("department_id", 1), ("state", 1), ("next_role", 1), ("created_at", 1),
+            ])
             await db.approval_audit.create_index("interrupt_id")
             await db.approval_audit.create_index([("tenant_id", 1), ("grant_expires_at", 1)])
             await db.conversation_leases.create_index("expires_at", expireAfterSeconds=0)
@@ -310,6 +313,11 @@ class AgentLoader:
             checkpoint_id = self.checkpoint_thread_id(tenant_id, user_id, thread_id)
             await self._checkpointer.adelete_thread(checkpoint_id)
         db = get_db()
+        await db.order_reviews.update_many(
+            {"tenant_id": tenant_id, "thread": thread_id, "owner": user_id,
+             "state": {"$in": ["pending", "approved"]}},
+            {"$set": {"state": "cancelled", "next_role": None}},
+        )
         await db.display_messages.delete_one(owner)
         await db.harness_traces.delete_one(owner)
         await db.conversations.delete_one(owner)

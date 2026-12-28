@@ -18,7 +18,7 @@ def _get_env_list(key: str, default: str = "") -> list[str]:
 
 # ============ 运行环境 / 安全 ============
 APP_ENV = get_env("APP_ENV", "dev")                 # dev | prod
-AUTH_MODE = get_env("AUTH_MODE", "dev")             # dev | jwt
+AUTH_MODE = get_env("AUTH_MODE", "dev")             # dev | jwt | oidc
 JWT_SECRET = get_env("JWT_SECRET", "dev-insecure-secret-change-me-32chars-min")
 JWT_ALGORITHM = "HS256"
 JWT_TTL_SECONDS = get_env_int("JWT_TTL_SECONDS", 3600)

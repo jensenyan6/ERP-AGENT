@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from fastapi import HTTPException
 
 from ..orders import action_digest, normalize_action
+from . import security
 from .security import Identity, can_approve
 
 
@@ -53,6 +54,8 @@ def pending_from_state(state, identity: Identity) -> Pending | None:
             name = request.get("name")
             try:
                 data = normalize_action(name, request.get("args"))
+                if security.APP_ENV == "prod" and name != "order_create" and "expected_version" not in data:
+                    raise ValueError("请查询 ERP 当前订单版本后重新申请")
                 actions.append({"tool_name": name, "order_data": data})
             except ValueError as exc:
                 actions.append({"tool_name": name, "error": str(exc)})
