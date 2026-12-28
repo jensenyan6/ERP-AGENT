@@ -3,12 +3,14 @@ Agent 回归评测（可选 live 模式）。
 
 用法：
     python evals/run_eval.py            # 只做静态校验/提示
-    python evals/run_eval.py --live     # 真实调用 Agent（需要 LLM + MCP + MongoDB）
+    python evals/run_eval.py --live     # 配置 EVAL_API_ORIGIN 与 EVAL_ACCESS_TOKEN
 
 输出 evals/report.json，失败时退出码非 0，可接 CI / 发布门禁。
 """
 import argparse
-import asyncio
+import os
+
+import httpx
 import json
 import sys
 import time
@@ -29,30 +31,21 @@ def load_cases() -> list[dict]:
     return json.loads((Path(__file__).parent / "cases.json").read_text(encoding="utf-8"))
 
 
-async def run_live(cases: list[dict], tenant_id: str, user_id: str) -> dict:
-    from src.api_view.agent_loader import agent_loader
-    from src.api_view.api.chat import stream_chat_response
+def run_live(cases: list[dict], client: httpx.Client) -> dict:
+    from scripts.verify_demo import collect
 
     report = {"cases": [], "passed": 0, "failed": 0}
     for case in cases:
-        thread_id = f"eval-{case['id']}-{uuid.uuid4().hex[:6]}"
-        tools, tokens, errors = [], [], []
         started = time.perf_counter()
-        async for ev in stream_chat_response(
-            case["message"], thread_id,
-            user_id=user_id, username="评测", tenant_id=tenant_id,
-        ):
-            head = ev.split("\n", 1)[0]
-            if head == "event: tool_start":
-                data = json.loads(ev.split("data: ", 1)[1])
-                tools.append(data.get("name"))
-            elif head == "event: token":
-                data = json.loads(ev.split("data: ", 1)[1])
-                tokens.append(data.get("content", ""))
-            elif head == "event: error":
-                errors.append(ev)
-
-        answer = "".join(tokens)
+        try:
+            events = collect(client.post("/api/chat/stream", json={
+                "message": case["message"], "thread_id": "eval-" + uuid.uuid4().hex,
+            }))
+            errors = [kind for kind, _ in events if kind in {"error", "interrupt"}]
+        except (httpx.HTTPError, ValueError, AssertionError, IndexError, KeyError):
+            events, errors = [], ["request_failed"]
+        tools = [data.get("name") for kind, data in events if kind == "tool_start"]
+        answer = "".join(data.get("content", "") for kind, data in events if kind == "token")
         elapsed = time.perf_counter() - started
         missing_tools = [t for t in case.get("expect_tools", []) if t not in tools]
         keyword_ok = any(k in answer for k in case.get("expect_any", [])) if case.get("expect_any") else True
@@ -69,7 +62,6 @@ async def run_live(cases: list[dict], tenant_id: str, user_id: str) -> dict:
             "answer_len": len(answer),
         })
         report["passed" if passed else "failed"] += 1
-        await agent_loader.delete_conversation(thread_id, tenant_id, user_id)
 
     return report
 
@@ -77,8 +69,6 @@ async def run_live(cases: list[dict], tenant_id: str, user_id: str) -> dict:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true", help="真实调用 Agent")
-    parser.add_argument("--tenant", default="eval-tenant")
-    parser.add_argument("--user", default="eval-user")
     args = parser.parse_args()
 
     cases = load_cases()
@@ -86,7 +76,15 @@ def main():
         print(f"Loaded {len(cases)} eval cases. 使用 --live 执行真实回归。")
         return 0
 
-    report = asyncio.run(run_live(cases, args.tenant, args.user))
+    origin = httpx.URL(os.getenv("EVAL_API_ORIGIN", ""))
+    token = os.getenv("EVAL_ACCESS_TOKEN", "").strip()
+    if (not origin.host or origin.userinfo or origin.raw_path != b"/" or origin.fragment or not token
+            or (origin.scheme != "https" and not (
+                origin.scheme == "http" and origin.host in {"127.0.0.1", "::1", "localhost"}))):
+        parser.error("请配置专用测试环境 EVAL_API_ORIGIN（HTTPS 或回环地址）和 EVAL_ACCESS_TOKEN")
+    with httpx.Client(base_url=origin, headers={"Authorization": "Bearer " + token},
+                      timeout=120, trust_env=False) as client:
+        report = run_live(cases, client)
     out = Path(__file__).parent / "report.json"
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))

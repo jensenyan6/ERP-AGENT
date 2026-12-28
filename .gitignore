@@ -42,3 +42,4 @@ src/download/
 .idea/
 .DS_Store
 Thumbs.db
+evals/report.json
