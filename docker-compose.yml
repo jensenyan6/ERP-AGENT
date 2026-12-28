@@ -41,6 +41,7 @@ services:
       MONGODB_URI: mongodb://mongo:27017
       MONGODB_DB_NAME: erp_agent
       ERP_BASE_URL: ${ERP_BASE_URL}
+      ERP_SERVICE_TOKEN: ${ERP_SERVICE_TOKEN}
       MCP_HOST: 0.0.0.0
       MCP_PORT: 9000
       MCP_TRANSPORT: streamable-http

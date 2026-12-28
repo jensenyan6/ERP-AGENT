@@ -41,6 +41,11 @@ spec:
                 secretKeyRef:
                   name: erp-agent-secret
                   key: MCP_AUTH_TOKEN
+            - name: ERP_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: erp-connection
+                  key: ERP_SERVICE_TOKEN
           readinessProbe:
             tcpSocket:
               port: 9000

@@ -124,7 +124,7 @@ def demo_app(uri):
         JWT_SECRET=secrets.token_hex(32), MCP_AUTH_TOKEN=secrets.token_hex(32),
         MCP_TRANSPORT="streamable-http", MCP_STREAMABLE_PATH="/mcp",
         MCP_HOST="127.0.0.1", MCP_SERVER_URL="http://127.0.0.1:" + str(local_port()),
-        ERP_BASE_URL="http://127.0.0.1:1", MONGODB_URI=uri, MONGODB_DB_NAME="procurement_demo",
+        ERP_SERVICE_TOKEN="", ERP_BASE_URL="http://127.0.0.1:1", MONGODB_URI=uri, MONGODB_DB_NAME="procurement_demo",
         LLM_BASE_URL="http://127.0.0.1:1", LLM_API_KEY="demo", LLM_FALLBACK_MODEL="",
         SEARCH_ENABLE="false", REDIS_URL="", SANDBOX_MODE="state", SANDBOX_SHARED="false",
         IDEMPOTENCY_REQUIRED="true", LANGSMITH_TRACING="false", LANGCHAIN_TRACING_V2="false",

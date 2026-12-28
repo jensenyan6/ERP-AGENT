@@ -9,6 +9,7 @@ os.environ.update(
     APP_ENV="dev",
     AUTH_MODE="dev",
     JWT_SECRET="local-tests-only-never-use-this-key-in-production",
+    ERP_SERVICE_TOKEN="",
     ERP_BASE_URL="http://127.0.0.1:1",
     MONGODB_URI="mongodb://127.0.0.1:1",
     MCP_AUTH_TOKEN="",

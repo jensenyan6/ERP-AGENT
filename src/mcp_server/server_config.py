@@ -9,6 +9,8 @@ from ..agent.env_utils import get_env
 APP_ENV = get_env("APP_ENV", "dev")
 ERP_BASE_URL = get_env("ERP_BASE_URL", "http://127.0.0.1:8081")
 
+ERP_SERVICE_TOKEN = get_env("ERP_SERVICE_TOKEN", "").strip()
+
 # MCP Server 监听配置
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "9000"))

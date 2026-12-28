@@ -183,3 +183,51 @@ def test_mcp_catalog_rejects_incomplete_gateway_and_ignores_extra_tools(monkeypa
         mcp_client._published_tools(expected[:-1])
     with pytest.raises(mcp_client.GatewayUnavailable):
         mcp_client._published_tools([*expected, expected[0]])
+
+
+def test_erp_service_credentials_and_cookie_isolation(monkeypatch):
+    from src.mcp_server import http_base, trace
+
+    monkeypatch.setattr(server_main, "APP_ENV", "prod")
+    monkeypatch.setattr(server_main, "IDEMPOTENCY_REQUIRED", True)
+    monkeypatch.setattr(server_main, "MCP_AUTH_TOKEN", "m" * 40)
+    monkeypatch.setattr(server_main, "ERP_BASE_URL", "https://erp.test")
+    for token in ("", "m" * 40):
+        monkeypatch.setattr(server_main, "ERP_SERVICE_TOKEN", token)
+        with pytest.raises(RuntimeError):
+            server_main.validate_mcp_config()
+    monkeypatch.setattr(server_main, "ERP_SERVICE_TOKEN", "service-test")
+    server_main.validate_mcp_config()
+    monkeypatch.setattr(server_main, "ERP_BASE_URL", "http://erp.test")
+    with pytest.raises(RuntimeError):
+        server_main.validate_mcp_config()
+
+    monkeypatch.setattr(http_base, "ERP_BASE_URL", "https://erp.test")
+    monkeypatch.setattr(http_base, "ERP_SERVICE_TOKEN", "service-test")
+    monkeypatch.setattr(http_base.erp_client, "_client", None)
+    users = []
+
+    def handle(req):
+        assert req.headers["Authorization"] == "Bearer service-test"
+        assert "cookie" not in req.headers
+        users.append(req.headers["X-User-Id"])
+        return httpx.Response(202, json={"code": 200}, headers={"Set-Cookie": "session=private; Path=/"})
+
+    async def run():
+        client = http_base.erp_client
+        original = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(
+            transport=httpx.MockTransport(handle), **kw
+        ))
+        try:
+            for user in ("one", "two"):
+                trace.bind("req", "factory", user)
+                result = await client.post("/api/orders/create")
+                assert result["code"] == 202
+            with pytest.raises(RuntimeError):
+                await http_base._service_headers(httpx.Request("GET", "http://erp.test"))
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    assert users == ["one", "two"]

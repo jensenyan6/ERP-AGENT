@@ -5,6 +5,7 @@ FastMCP 实例创建，注册所有 tools；支持 SSE / Streamable HTTP，支�
 import sys
 import os
 import secrets
+from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 
 # Windows 控制台默认 GBK，输出 emoji/中文日志会抛 UnicodeEncodeError
@@ -24,6 +25,8 @@ from fastmcp.exceptions import AuthorizationError
 
 from src.mcp_server.server_config import (
     APP_ENV,
+    ERP_BASE_URL,
+    ERP_SERVICE_TOKEN,
     IDEMPOTENCY_REQUIRED,
     IDEMPOTENCY_TTL_SECONDS,
     MCP_HOST,
@@ -110,6 +113,12 @@ def validate_mcp_config():
     if APP_ENV == "prod":
         if len(MCP_AUTH_TOKEN.strip()) < 32 or not IDEMPOTENCY_REQUIRED:
             raise RuntimeError("生产环境必须配置至少 32 字符的 MCP_AUTH_TOKEN 并启用幂等存储")
+        endpoint = urlsplit(ERP_BASE_URL)
+        if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+                or endpoint.query or endpoint.fragment):
+            raise RuntimeError("生产 ERP_BASE_URL 必须是无凭证、无查询参数的 HTTPS 服务地址")
+        if not ERP_SERVICE_TOKEN or ERP_SERVICE_TOKEN == MCP_AUTH_TOKEN:
+            raise RuntimeError("生产环境需要独立的 ERP_SERVICE_TOKEN")
     elif not MCP_AUTH_TOKEN and MCP_HOST not in {"127.0.0.1", "localhost", "::1"}:
         raise RuntimeError("未鉴权的开发 MCP 只能监听本机")
 
