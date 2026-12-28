@@ -5,7 +5,12 @@ metadata:
   namespace: erp-agent
 data:
   APP_ENV: "prod"
-  AUTH_MODE: "jwt"
+  AUTH_MODE: "oidc"
+  OIDC_ISSUER: "https://identity.example.com"
+  OIDC_AUDIENCE: "erp-procurement"
+  OIDC_JWKS_URL: "https://identity.example.com/.well-known/jwks.json"
+  FINANCE_REVIEW_CNY: "10000"
+  SANDBOX_DOCKER_HOST: "tcp://sandbox.example.com:2376"
   JWT_TTL_SECONDS: "3600"
   DEFAULT_TENANT: "default"
   ALLOWED_ORIGINS: "https://your-frontend.example.com"

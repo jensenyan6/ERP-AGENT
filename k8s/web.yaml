@@ -38,10 +38,19 @@ spec:
             - secretRef:
                 name: erp-agent-secret
           env:
-            # 通过 Pod 内的 DinD sidecar 创建用户沙箱
             - name: DOCKER_HOST
-              value: "tcp://127.0.0.1:2375"
+              valueFrom:
+                configMapKeyRef:
+                  name: erp-agent-config
+                  key: SANDBOX_DOCKER_HOST
+            - name: DOCKER_TLS_VERIFY
+              value: "1"
+            - name: DOCKER_CERT_PATH
+              value: /run/sandbox-tls
           volumeMounts:
+            - name: sandbox-tls
+              mountPath: /run/sandbox-tls
+              readOnly: true
             - name: downloads
               mountPath: /app/src/download
           readinessProbe:
@@ -64,30 +73,11 @@ spec:
               cpu: "2"
               memory: 4Gi
 
-        # ⚠️ DinD 仅作为过渡方案：生产更高安全等级应替换为独立 gVisor/microVM
-        # 沙箱服务（例如 sandbox-agent），不要把 privileged 容器当作最终安全边界。
-        - name: dind
-          image: docker:24-dind
-          securityContext:
-            privileged: true
-          env:
-            - name: DOCKER_TLS_CERTDIR
-              value: ""
-          args: ["--host=tcp://127.0.0.1:2375", "--host=unix:///var/run/docker.sock"]
-          volumeMounts:
-            - name: dind-storage
-              mountPath: /var/lib/docker
-          resources:
-            requests:
-              cpu: 500m
-              memory: 1Gi
-            limits:
-              cpu: "2"
-              memory: 4Gi
-
       volumes:
         - name: downloads
           persistentVolumeClaim:
             claimName: erp-agent-downloads
-        - name: dind-storage
-          emptyDir: {}
+        - name: sandbox-tls
+          secret:
+            secretName: sandbox-client-tls
+            defaultMode: 0400

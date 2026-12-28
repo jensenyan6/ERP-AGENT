@@ -129,7 +129,7 @@ def create_secure_sandbox(config: SandboxConfig | None = None) -> CustomOpenSand
     host_config_kwargs["security_opt"] = security_opts
 
     # 环境变量
-    environment = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}
+    environment = {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}
     environment.update(config.env_vars)
 
     try:
@@ -156,16 +156,15 @@ def create_secure_sandbox(config: SandboxConfig | None = None) -> CustomOpenSand
             f"Secure sandbox created: {config.name} ({container.id[:12]})"
         )
 
+        try:
+            sandbox = CustomOpenSandbox(container_name=config.name)
+            _init_runtimes(sandbox, config.runtimes)
+            return sandbox
+        except Exception:
+            container.remove(force=True)
+            raise
     finally:
         client.close()
-
-    # 创建 CustomOpenSandbox 实例连接到新容器
-    sandbox = CustomOpenSandbox(container_name=config.name)
-
-    # 初始化运行时环境
-    _init_runtimes(sandbox, config.runtimes)
-
-    return sandbox
 
 
 # ============================================================

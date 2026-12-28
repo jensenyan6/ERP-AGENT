@@ -3,6 +3,9 @@ Docker 沙箱后端
 继承 deepagents BaseSandbox，通过 Docker SDK 在隔离容器中执行命令和操作文件。
 容器名: erp-sandbox（由 SandboxManager 管理）.
 """
+import base64
+import posixpath
+import uuid
 import docker
 import shlex
 from ...downloads import MAX_BYTES
@@ -120,7 +123,8 @@ class CustomOpenSandbox(BaseSandbox):
         try:
             # 在工作目录下执行命令
             exec_result = self._container.exec_run(
-                cmd=["bash", "-c", f"cd {self._work_dir} && {command}"],
+                cmd=["timeout", "--kill-after=2s", str(max(1, int(timeout or self._default_timeout))),
+                     "bash", "-c", command],
                 demux=True,  # 分离 stdout/stderr
                 workdir=self._work_dir,
             )
@@ -360,24 +364,30 @@ class CustomOpenSandbox(BaseSandbox):
             return f"Download failed: {e}"
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        """上传文件到容器（tar 流方式）"""
+        """通过容器内非特权进程写入 tmpfs，最后在同一目录原子替换。"""
         results = []
         for path, content in files:
+            directory = posixpath.dirname(path) or "."
+            temp = posixpath.join(directory, ".upload-" + uuid.uuid4().hex)
             try:
-                dir_name = "/".join(path.rstrip("/").split("/")[:-1]) or "/"
-                file_name = path.split("/")[-1]
-
-                tar_stream = io.BytesIO()
-                with tarfile.open(fileobj=tar_stream, mode="w") as tar:
-                    info = tarfile.TarInfo(name=file_name)
-                    info.size = len(content)
-                    tar.addfile(info, io.BytesIO(content))
-                tar_stream.seek(0)
-
-                self._container.put_archive(dir_name, tar_stream.read())
+                if len(content) > MAX_BYTES:
+                    raise ValueError("文件超出大小限制")
+                for offset in range(0, max(len(content), 1), 65536):
+                    chunk = base64.b64encode(content[offset:offset + 65536]).decode("ascii")
+                    result = self._container.exec_run([
+                        "python3", "-I", "-S", "-c",
+                        "import sys,base64; p,m,c=sys.argv[1:]; "
+                        "f=open(p,m); f.write(base64.b64decode(c)); f.close()",
+                        temp, "ab" if offset else "xb", chunk,
+                    ])
+                    if result.exit_code:
+                        raise IOError("沙箱临时文件写入失败")
+                if self._container.exec_run(["mv", "-fT", "--", temp, path]).exit_code:
+                    raise IOError("无法发布沙箱文件")
                 results.append(FileUploadResponse(path=path, error=None))
-            except Exception as e:
-                results.append(FileUploadResponse(path=path, error=str(e)))
+            except Exception as exc:
+                self._container.exec_run(["rm", "-f", "--", temp])
+                results.append(FileUploadResponse(path=path, error=str(exc)))
         return results
 
     def upload_directory(self, local_dir: str, remote_dir: str) -> str:
